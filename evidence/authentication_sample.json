@@ -1,0 +1,13 @@
+{
+  "evidence_source": "synthetic local fixture for offline analyzer verification",
+  "synthetic": true,
+  "controls": {
+    "mfa_available": true,
+    "mfa_required_for_staff": false,
+    "login_rate_limiting_documented": true,
+    "account_lockout_policy_documented": null,
+    "session_timeout_documented": true,
+    "logout_invalidation_documented": "unknown",
+    "password_reset_identity_verification_documented": false
+  }
+}

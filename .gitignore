@@ -1,0 +1,90 @@
+# Python virtual environments
+/.venv/
+/venv/
+/ENV/
+/env/
+
+# Python bytecode and test/tool caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
+
+# Local environment variables and credentials
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+credentials.json
+credentials.yaml
+credentials.yml
+credentials.toml
+credentials.ini
+credentials.txt
+*_credentials.json
+*_credentials.yaml
+*_credentials.yml
+*_credentials.toml
+*.credentials
+
+# API tokens, secret files, and private keys
+api_token.json
+api_token.yaml
+api_token.yml
+api_token.toml
+api_tokens.json
+api_tokens.yaml
+api_tokens.yml
+api_tokens.toml
+*_token.json
+*_tokens.json
+*_secret.json
+*_secrets.json
+secrets.json
+secrets.yaml
+secrets.yml
+secrets.toml
+secrets.ini
+*.token
+*.tokens
+*.secret
+*.secrets
+*.pem
+*.key
+*.p12
+*.pfx
+*.p7b
+*.p7c
+id_rsa*
+id_ed25519*
+
+# Logs and temporary/editor files
+/logs/
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+~$*
+
+# Generated reports are local artifacts
+/reports/
+
+# Raw evidence is private by default. Only synthetic fixtures are allowlisted.
+/evidence/*
+!/evidence/sample_headers.json
+!/evidence/authentication_sample.json
+
+# Windows OS metadata
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
