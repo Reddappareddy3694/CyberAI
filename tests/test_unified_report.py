@@ -1,10 +1,13 @@
 import unittest
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 from agent.report_generator import (
     EVIDENCE_FILE,
     PACO_HEADER_REPORT_FILE,
+    REPORT_FILE,
     VERIFICATION_STATUSES,
     build_unified_report,
     load_paco_header_report,
@@ -45,6 +48,19 @@ class UnifiedReportTests(unittest.TestCase):
         }
         self.header_report = build_header_report(self.paco_evidence)
 
+    def test_module_and_script_execution_modes(self):
+        root = Path(__file__).resolve().parent.parent
+        for arguments in (
+            ["-m", "agent.report_generator"],
+            ["agent/report_generator.py"],
+        ):
+            result = subprocess.run(
+                [sys.executable, *arguments], cwd=root, capture_output=True,
+                text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("REPORT GENERATION COMPLETE", result.stdout)
+
     def test_auth_evidence_must_be_explicitly_synthetic(self):
         with self.assertRaises(ValueError):
             unified_findings(self.paco_evidence, {"synthetic": False, "controls": {}})
@@ -82,6 +98,44 @@ class UnifiedReportTests(unittest.TestCase):
             self.assertNotIn(secret, report)
         self.assertNotIn("Authorization", report)
         self.assertNotIn("X-Session-Token", report)
+
+    def test_each_group_has_quality_and_preserves_original_statuses(self):
+        groups = unified_findings(
+            self.paco_evidence, self.synthetic_auth, self.header_report
+        )
+        headers, cookies, authentication = groups
+        for group in groups:
+            for finding in group:
+                self.assertIn("evidence_quality", finding)
+                self.assertFalse(finding["evidence_quality"]["is_vulnerability_confirmed"])
+                self.assertEqual(finding["evidence_quality"]["verification_status"], "NOT ASSESSED")
+                self.assertEqual(finding["traceability"]["verification_status"], "NOT ASSESSED")
+        self.assertTrue(all(item["evidence_quality"]["level"] == "INSUFFICIENT" for item in authentication))
+        self.assertTrue(all(item["evidence_quality"]["synthetic_evidence"] for item in authentication))
+        self.assertTrue(all(not item["evidence_quality"]["synthetic_evidence"] for item in headers + cookies))
+
+    def test_quality_booleans_render_as_yes_no_and_output_path_is_unchanged(self):
+        headers, cookies, authentication = unified_findings(
+            self.paco_evidence, self.synthetic_auth, self.header_report
+        )
+        findings = headers + cookies + authentication
+        for synthetic in (False, True):
+            for verification_present in (False, True):
+                findings[0]["evidence_quality"]["synthetic_evidence"] = synthetic
+                findings[0]["evidence_quality"]["independent_verification_record_present"] = verification_present
+                findings[0]["presentation"]["evidence_quality"] = findings[0]["evidence_quality"]
+                report = build_unified_report(
+                    self.paco_evidence, headers, cookies, authentication
+                )
+                self.assertIn(
+                    "<strong>Synthetic evidence:</strong> "
+                    + ("Yes" if synthetic else "No"), report
+                )
+                self.assertIn(
+                    "<strong>Independent verification record present:</strong> "
+                    + ("Yes" if verification_present else "No"), report
+                )
+        self.assertEqual(REPORT_FILE.name, "paco_security_report.html")
 
     def test_every_finding_has_traceable_metadata_without_inferred_verification(self):
         headers, cookies, authentication = unified_findings(
@@ -182,6 +236,7 @@ class UnifiedReportTests(unittest.TestCase):
             "verification_steps_required",
             "potential_impact_unconfirmed",
             "recommended_remediation",
+            "evidence_quality",
         }
 
         for finding in headers + cookies + authentication:
@@ -194,6 +249,11 @@ class UnifiedReportTests(unittest.TestCase):
             "Verification steps required",
             "Potential impact (unconfirmed)",
             "Recommended remediation",
+            "Evidence Quality",
+            "Quality level:",
+            "Explanation/reasons:",
+            "Synthetic evidence:",
+            "Independent verification record present:",
         ):
             self.assertIn(heading, report)
         self.assertIn("Unconfirmed: no impact to a real service can be inferred from synthetic fixture data.", report)

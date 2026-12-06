@@ -88,3 +88,6 @@ id_ed25519*
 Thumbs.db
 Desktop.ini
 $RECYCLE.BIN/
+
+# Private live-site collector
+/agent/collect_public_headers.py

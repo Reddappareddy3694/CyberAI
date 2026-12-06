@@ -8,9 +8,11 @@ from urllib.parse import urlsplit, urlunsplit
 if __package__:
     from .auth_analyzer import analyze_authentication, load_evidence as load_auth_evidence
     from .cookie_analyzer import analyze_cookies as run_cookie_analyzer
+    from .evidence_quality import assess_findings_quality
 else:  # Support the existing `python agent/report_generator.py` entry point.
     from auth_analyzer import analyze_authentication, load_evidence as load_auth_evidence
     from cookie_analyzer import analyze_cookies as run_cookie_analyzer
+    from evidence_quality import assess_findings_quality
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 EVIDENCE_FILE = BASE_DIR / "evidence" / "paco_login_headers.json"
@@ -191,6 +193,7 @@ def finding_presentation(finding, synthetic=False):
             "Potential impact has not been established from the supplied evidence."
         ),
         "recommended_remediation": finding["recommendation"],
+        "evidence_quality": finding["evidence_quality"],
     }
 
     if synthetic:
@@ -413,6 +416,14 @@ def unified_findings(data, authentication_evidence, header_report=None):
                 "No live checks, credentials, cookies, or session data were used.",
             ],
         )
+    assessed_findings = assess_findings_quality(
+        header_findings + cookie_findings + auth_findings
+    )
+    header_end = len(header_findings)
+    cookie_end = header_end + len(cookie_findings)
+    header_findings = assessed_findings[:header_end]
+    cookie_findings = assessed_findings[header_end:cookie_end]
+    auth_findings = assessed_findings[cookie_end:]
     for finding in header_findings + cookie_findings:
         finding["presentation"] = finding_presentation(finding)
     for finding in auth_findings:
@@ -443,12 +454,30 @@ def build_unified_report(data, header_findings, cookie_findings, auth_findings):
             ("verification_steps_required", "Verification steps required"),
             ("potential_impact_unconfirmed", "Potential impact (unconfirmed)"),
             ("recommended_remediation", "Recommended remediation"),
+            ("evidence_quality", "Evidence Quality"),
         )
+        def render_value(finding, key):
+            value = finding["presentation"][key]
+            if key != "evidence_quality":
+                return escape(value)
+            quality = value
+            reasons = " ".join(quality["reasons"])
+            synthetic_label = "Yes" if quality["synthetic_evidence"] else "No"
+            verification_label = (
+                "Yes" if quality["independent_verification_record_present"] else "No"
+            )
+            return (
+                f"<strong>Quality level:</strong> {escape(quality['level'])}<br>"
+                f"<strong>Explanation/reasons:</strong> {escape(reasons)}<br>"
+                f"<strong>Synthetic evidence:</strong> {escape(synthetic_label)}<br>"
+                "<strong>Independent verification record present:</strong> "
+                f"{escape(verification_label)}"
+            )
         rows = "".join(
             "<tr>" + "".join(
                 f"<td>{escape(finding['title'])}</td><td>{escape(finding['status'])}</td>"
                 + "".join(
-                    f"<td>{escape(finding['presentation'][key])}</td>"
+                    f"<td>{render_value(finding, key)}</td>"
                     for key, _ in presentation_fields
                 )
                 + f"<td>{metadata_details(finding['traceability'])}</td></tr>"
