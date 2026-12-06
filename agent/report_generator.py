@@ -9,10 +9,12 @@ if __package__:
     from .auth_analyzer import analyze_authentication, load_evidence as load_auth_evidence
     from .cookie_analyzer import analyze_cookies as run_cookie_analyzer
     from .evidence_quality import assess_findings_quality
+    from .evidence_provenance import validate_evidence_provenance
 else:  # Support the existing `python agent/report_generator.py` entry point.
     from auth_analyzer import analyze_authentication, load_evidence as load_auth_evidence
     from cookie_analyzer import analyze_cookies as run_cookie_analyzer
     from evidence_quality import assess_findings_quality
+    from evidence_provenance import validate_evidence_provenance
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 EVIDENCE_FILE = BASE_DIR / "evidence" / "paco_login_headers.json"
@@ -433,11 +435,46 @@ def unified_findings(data, authentication_evidence, header_report=None):
 
 def build_unified_report(data, header_findings, cookie_findings, auth_findings):
     """Render actual PACO evidence and synthetic auth evidence in distinct sections."""
+    def safe_evidence_reference(value):
+        try:
+            candidate = Path(str(value))
+            if candidate.is_absolute():
+                resolved = candidate.resolve()
+                try:
+                    return resolved.relative_to(BASE_DIR.resolve()).as_posix()
+                except ValueError:
+                    return candidate.name or "External evidence path"
+            if ".." in candidate.parts:
+                return candidate.name or "Rejected evidence path"
+            return candidate.as_posix()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return "Invalid evidence path"
+
+    provenance_records = {}
+    for finding in header_findings + cookie_findings + auth_findings:
+        metadata = finding.get("traceability", {})
+        evidence_file = metadata.get("evidence_file")
+        source = metadata.get("evidence_source")
+        if isinstance(evidence_file, str) and evidence_file not in provenance_records:
+            provenance_records[evidence_file] = validate_evidence_provenance(
+                evidence_file,
+                {"evidence_source": source, "evidence_file": evidence_file},
+                project_root=BASE_DIR,
+            )
+    provenance_rows = "".join(
+        "<tr>" + "".join(
+            f"<td>{escape(value)}</td>" for value in (
+                safe_evidence_reference(item["evidence_file"]), item["status"], item["sha256"] or "Not available",
+                "; ".join(item["details"]),
+            )
+        ) + "</tr>"
+        for item in provenance_records.values()
+    )
     def finding_table(findings):
         def metadata_details(metadata):
             fields = (
                 ("Evidence source", metadata["evidence_source"]),
-                ("Evidence file", metadata["evidence_file"]),
+                ("Evidence file", safe_evidence_reference(metadata["evidence_file"])),
                 ("Collection timestamp", metadata["collection_timestamp"] or "Not recorded"),
                 ("Assessment scope", metadata["assessment_scope"]),
                 ("Verification status", metadata["verification_status"]),
@@ -538,7 +575,11 @@ th {{background:#eaf0f7}} .notice {{background:#fff5dc;padding:15px;border-left:
 <section><h2>3. Synthetic authentication evidence — NOT PACO FINDINGS</h2>
 <div class="notice"><strong>Separate synthetic fixture.</strong> These results are illustrative test data and do not describe PACO or any real service.</div>
 {finding_table(synthetic_findings)}</section>
-<section><h2>4. Limitations and method</h2><ul>
+<section><h2>4. Evidence provenance validation</h2>
+<p>Checks are deterministic and local: file existence, JSON readability, required provenance metadata, source consistency where the file embeds a source, and SHA-256 integrity digest. The digest is informational unless a trusted recorded digest is supplied; this check does not authenticate evidence or verify findings.</p>
+<table><tr><th>Evidence file</th><th>Validation status</th><th>SHA-256</th><th>Details</th></tr>{provenance_rows}</table>
+<p>Provenance validation never changes verification status or confirms a vulnerability. Evidence files are opened read-only; no network requests are made.</p></section>
+<section><h2>5. Limitations and method</h2><ul>
 <li>PACO header and cookie results reflect only the saved local evidence; no website was contacted.</li>
 <li>Authentication results reflect explicit booleans in a separate synthetic fixture.</li>
 <li>Authentication controls marked OBSERVED are documented assertions, not proof of implementation.</li>
