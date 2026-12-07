@@ -42,13 +42,14 @@ def load_evidence():
         return json.load(file)
 
 
-def load_paco_header_report():
-    if not PACO_HEADER_REPORT_FILE.exists():
+def load_paco_header_report(path=PACO_HEADER_REPORT_FILE):
+    path = Path(path)
+    if not path.exists():
         raise FileNotFoundError(
-            f"PACO header analysis report not found: {PACO_HEADER_REPORT_FILE}. "
+            f"PACO header analysis report not found: {path}. "
             "Generate it from evidence/paco_login_headers.json first."
         )
-    with PACO_HEADER_REPORT_FILE.open("r", encoding="utf-8") as file:
+    with path.open("r", encoding="utf-8") as file:
         return json.load(file)
 
 
@@ -764,17 +765,21 @@ by this evidence collection.
 </html>"""
 
 
-def main():
-    data = load_evidence()
-    authentication_evidence = load_auth_evidence(AUTH_EVIDENCE_FILE)
+def main(evidence_file=EVIDENCE_FILE, auth_evidence_file=AUTH_EVIDENCE_FILE,
+         header_report_file=PACO_HEADER_REPORT_FILE, report_file=REPORT_FILE):
+    with Path(evidence_file).open("r", encoding="utf-8") as file:
+        data = json.load(file)
+    authentication_evidence = load_auth_evidence(auth_evidence_file)
+    header_report = load_paco_header_report(header_report_file)
     header_findings, cookie_findings, auth_findings = unified_findings(
-        data, authentication_evidence
+        data, authentication_evidence, header_report
     )
     findings = header_findings + cookie_findings
     report = build_unified_report(data, header_findings, cookie_findings, auth_findings)
 
-    REPORT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    REPORT_FILE.write_text(report, encoding="utf-8")
+    report_file = Path(report_file)
+    report_file.parent.mkdir(parents=True, exist_ok=True)
+    report_file.write_text(report, encoding="utf-8")
 
     print("===== CYBERAI REPORT GENERATOR =====")
     print("Target:", data.get("url", "Unknown"))
@@ -784,7 +789,7 @@ def main():
         if item["status"] in ("NOT OBSERVED", "REVIEW REQUIRED")
     ))
     print("Total checks:", len(findings))
-    print("Report created:", REPORT_FILE)
+    print("Report created:", report_file)
     print("Synthetic authentication checks:", len(auth_findings))
     print("Cookie values, passwords, or session tokens included: NO")
     print("===== REPORT GENERATION COMPLETE =====")

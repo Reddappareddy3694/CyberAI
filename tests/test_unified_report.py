@@ -1,17 +1,21 @@
 import unittest
 import json
-from pathlib import Path
+import contextlib
+import io
+import shutil
 import subprocess
 import sys
+from pathlib import Path
+from unittest.mock import patch
+import tempfile
 
 from agent.report_generator import (
-    EVIDENCE_FILE,
     PACO_HEADER_REPORT_FILE,
     REPORT_FILE,
     VERIFICATION_STATUSES,
     build_unified_report,
-    load_paco_header_report,
     unified_findings,
+    main as report_main,
 )
 from agent.header_analyzer import build_report as build_header_report
 
@@ -48,18 +52,75 @@ class UnifiedReportTests(unittest.TestCase):
         }
         self.header_report = build_header_report(self.paco_evidence)
 
-    def test_module_and_script_execution_modes(self):
-        root = Path(__file__).resolve().parent.parent
-        for arguments in (
-            ["-m", "agent.report_generator"],
-            ["agent/report_generator.py"],
-        ):
-            result = subprocess.run(
-                [sys.executable, *arguments], cwd=root, capture_output=True,
-                text=True, check=False,
+    def test_report_entry_function_writes_compatible_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            evidence = root / "evidence" / "paco_login_headers.json"
+            auth = root / "evidence" / "authentication_sample.json"
+            header_path = root / "reports" / "paco_header_report.json"
+            output = root / "reports" / "paco_security_report.html"
+            for path, payload in (
+                (evidence, self.paco_evidence),
+                (auth, self.synthetic_auth),
+            ):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(payload), encoding="utf-8")
+            header_path.parent.mkdir(parents=True, exist_ok=True)
+            header_path.write_text(json.dumps(self.header_report), encoding="utf-8")
+            with patch("agent.report_generator.BASE_DIR", root), \
+                 patch("agent.report_generator.EVIDENCE_FILE", evidence), \
+                 patch("agent.report_generator.AUTH_EVIDENCE_FILE", auth), \
+                 patch("agent.report_generator.PACO_HEADER_REPORT_FILE", header_path):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    report_main(evidence, auth, header_path, output)
+            self.assertIn("REPORT GENERATION COMPLETE", stdout.getvalue())
+            self.assertTrue(output.is_file())
+            self.assertIn("Synthetic authentication evidence", output.read_text(encoding="utf-8"))
+
+    def test_no_argument_cli_works_as_module_and_script_from_temp_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "cyberai-copy"
+            agent_dir = project / "agent"
+            evidence_dir = project / "evidence"
+            reports_dir = project / "reports"
+            for folder in (agent_dir, evidence_dir, reports_dir):
+                folder.mkdir(parents=True, exist_ok=True)
+
+            source_agent = Path(__file__).resolve().parent.parent / "agent"
+            for module in (
+                "report_generator.py", "auth_analyzer.py", "cookie_analyzer.py",
+                "evidence_quality.py", "evidence_provenance.py",
+            ):
+                shutil.copy2(source_agent / module, agent_dir / module)
+            (agent_dir / "__init__.py").write_text("", encoding="utf-8")
+
+            (evidence_dir / "paco_login_headers.json").write_text(
+                json.dumps(self.paco_evidence), encoding="utf-8"
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("REPORT GENERATION COMPLETE", result.stdout)
+            (evidence_dir / "authentication_sample.json").write_text(
+                json.dumps(self.synthetic_auth), encoding="utf-8"
+            )
+            (reports_dir / "paco_header_report.json").write_text(
+                json.dumps(self.header_report), encoding="utf-8"
+            )
+
+            for mode in (
+                ["-m", "agent.report_generator"],
+                ["agent/report_generator.py"],
+            ):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(
+                        [sys.executable, *mode], cwd=project,
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("REPORT GENERATION COMPLETE", result.stdout)
+                    report_path = reports_dir / "paco_security_report.html"
+                    self.assertTrue(report_path.is_file())
+                    rendered = report_path.read_text(encoding="utf-8")
+                    self.assertIn("CyberAI Unified Security Assessment", rendered)
+                    self.assertIn("Synthetic authentication evidence — NOT PACO FINDINGS", rendered)
 
     def test_auth_evidence_must_be_explicitly_synthetic(self):
         with self.assertRaises(ValueError):
@@ -270,9 +331,8 @@ class UnifiedReportTests(unittest.TestCase):
         self.assertNotIn("<script>alert(1)</script>", report)
 
     def test_generated_paco_header_report_is_the_unified_report_source(self):
-        with EVIDENCE_FILE.open("r", encoding="utf-8") as file:
-            paco_evidence = json.load(file)
-        header_report = load_paco_header_report()
+        paco_evidence = self.paco_evidence
+        header_report = self.header_report
         headers, cookies, authentication = unified_findings(
             paco_evidence, self.synthetic_auth, header_report
         )
@@ -282,18 +342,82 @@ class UnifiedReportTests(unittest.TestCase):
 
         self.assertEqual(header_report["target"], paco_evidence["url"])
         self.assertEqual(PACO_HEADER_REPORT_FILE.name, "paco_header_report.json")
-        self.assertNotIn("example.test", report)
+        self.assertIn("paco.example", report)
 
     def test_sample_header_report_is_rejected_for_paco_evidence(self):
-        sample_path = Path(__file__).resolve().parent.parent / "evidence" / "sample_headers.json"
-        with sample_path.open("r", encoding="utf-8") as file:
-            sample_evidence = json.load(file)
-        with EVIDENCE_FILE.open("r", encoding="utf-8") as file:
-            paco_evidence = json.load(file)
+        sample_evidence = {"url": "https://synthetic.example", "headers": {}}
+        paco_evidence = self.paco_evidence
         sample_report = build_header_report(sample_evidence)
 
         with self.assertRaisesRegex(ValueError, "target does not match"):
             unified_findings(paco_evidence, self.synthetic_auth, sample_report)
+
+    def test_end_to_end_synthetic_inputs_write_escaped_private_safe_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            evidence = root / "evidence" / "paco_login_headers.json"
+            auth = root / "evidence" / "authentication_sample.json"
+            header_path = root / "reports" / "paco_header_report.json"
+            output = root / "reports" / "paco_security_report.html"
+            data = dict(self.paco_evidence)
+            data["headers"] = {
+                **self.paco_evidence["headers"],
+                "Content-Security-Policy": "<script>alert('XSS')</script>",
+            }
+            auth_evidence = dict(self.synthetic_auth)
+            for path, payload in ((evidence, data), (auth, auth_evidence)):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(payload), encoding="utf-8")
+            header_path.parent.mkdir(parents=True, exist_ok=True)
+            header_path.write_text(
+                json.dumps(build_header_report(data)), encoding="utf-8"
+            )
+
+            with patch("agent.report_generator.BASE_DIR", root), \
+                 patch("agent.report_generator.EVIDENCE_FILE", evidence), \
+                 patch("agent.report_generator.AUTH_EVIDENCE_FILE", auth), \
+                 patch("agent.report_generator.PACO_HEADER_REPORT_FILE", header_path):
+                report_main(evidence, auth, header_path, output)
+
+            rendered = output.read_text(encoding="utf-8")
+            self.assertIn("Evidence Quality", rendered)
+            self.assertIn("Evidence provenance validation", rendered)
+            self.assertIn("Synthetic authentication evidence — NOT PACO FINDINGS", rendered)
+            self.assertIn("&lt;script&gt;alert(&#x27;XSS&#x27;)&lt;/script&gt;", rendered)
+            self.assertNotIn("<script>alert('XSS')</script>", rendered)
+            self.assertNotIn(str(root), rendered)
+            for secret in ("COOKIE_VALUE_SECRET", "PASSWORD_SECRET", "SESSION_SECRET", "URL_SECRET"):
+                self.assertNotIn(secret, rendered)
+            self.assertNotIn("Authorization", rendered)
+            self.assertNotIn("X-Session-Token", rendered)
+            self.assertIn("VALID", rendered)
+            self.assertIn("reports/paco_header_report.json", rendered)
+
+    def test_provenance_failure_does_not_change_verification_or_confirmation(self):
+        groups = unified_findings(
+            self.paco_evidence, self.synthetic_auth, self.header_report
+        )
+        before = [
+            (item["status"], item["traceability"]["verification_status"],
+             item["evidence_quality"]["is_vulnerability_confirmed"])
+            for group in groups for item in group
+        ]
+        for group in groups:
+            for finding in group:
+                finding["traceability"]["evidence_file"] = "absent-synthetic.json"
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("agent.report_generator.BASE_DIR", Path(directory)):
+                rendered = build_unified_report(
+                    self.paco_evidence, *groups
+                )
+        after = [
+            (item["status"], item["traceability"]["verification_status"],
+             item["evidence_quality"]["is_vulnerability_confirmed"])
+            for group in groups for item in group
+        ]
+        self.assertEqual(before, after)
+        self.assertIn("MISSING_FILE", rendered)
+        self.assertIn("Provenance validation never changes verification status", rendered)
 
 
 if __name__ == "__main__":
