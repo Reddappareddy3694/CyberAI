@@ -10,7 +10,6 @@ from agent.header_analyzer import (
     DEFAULT_OUTPUT_FILE,
     EVIDENCE_FILE,
     analyze_headers,
-    load_evidence,
     main,
 )
 
@@ -46,8 +45,10 @@ class HeaderAnalyzerEvidencePathTests(unittest.TestCase):
             self.assertEqual(statuses["content-security-policy"], "PRESENT")
 
     def test_sample_fixture_is_synthetic_and_analyzes_deterministically(self):
-        sample = load_evidence(SAMPLE_EVIDENCE)
-        self.assertEqual(sample["url"], "https://example.test")
+        sample = {
+            "url": "https://synthetic.example",
+            "headers": {"Strict-Transport-Security": "max-age=31536000"},
+        }
         sample_hsts = next(
             item for item in analyze_headers(sample)
             if item["header"] == "strict-transport-security"

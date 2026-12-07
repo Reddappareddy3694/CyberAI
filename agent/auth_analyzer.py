@@ -6,7 +6,13 @@ credentials, cookies, tokens, or sessions.
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+if __package__:
+    from .json_input import JSONInputError, load_json_file, valid_text, valid_timestamp
+else:  # Support the existing direct script entry point.
+    from json_input import JSONInputError, load_json_file, valid_text, valid_timestamp
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -52,14 +58,27 @@ CHECKS = (
 )
 
 
-def analyze_authentication(evidence):
-    """Return review findings using only explicit boolean evidence fields."""
+def validate_authentication_evidence(evidence):
+    """Validate the authentication fixture envelope without inferring controls."""
     if not isinstance(evidence, dict):
         raise ValueError("Evidence must be a JSON object.")
+
+    if "synthetic" in evidence and type(evidence["synthetic"]) is not bool:
+        raise ValueError("Evidence field 'synthetic' must be a boolean when supplied.")
+    if "evidence_source" in evidence and not valid_text(evidence["evidence_source"]):
+        raise ValueError("Evidence field 'evidence_source' must be valid UTF-8 text.")
+    if "collected_at" in evidence and evidence["collected_at"] is not None and not valid_timestamp(evidence["collected_at"]):
+        raise ValueError("Evidence field 'collected_at' must be an ISO 8601 timestamp or null.")
 
     supplied = evidence.get("controls", {})
     if not isinstance(supplied, dict):
         raise ValueError("Evidence field 'controls' must be a JSON object.")
+    return supplied
+
+
+def analyze_authentication(evidence):
+    """Return review findings using only explicit boolean evidence fields."""
+    supplied = validate_authentication_evidence(evidence)
 
     findings = []
     for field, title, recommendation in CHECKS:
@@ -90,8 +109,15 @@ def analyze_authentication(evidence):
 
 def build_report(evidence, findings):
     """Build a report without copying arbitrary input or sensitive data."""
+    validate_authentication_evidence(evidence)
+    if not isinstance(findings, list):
+        raise ValueError("Findings must be a list.")
     counts = {"OBSERVED": 0, "REVIEW REQUIRED": 0, "NOT ASSESSED": 0}
     for finding in findings:
+        if (not isinstance(finding, dict)
+                or not isinstance(finding.get("status"), str)
+                or finding["status"] not in counts):
+            raise ValueError("Each authentication finding must have a supported status.")
         counts[finding["status"]] += 1
 
     return {
@@ -111,9 +137,11 @@ def build_report(evidence, findings):
     }
 
 
-def load_evidence(path):
-    with Path(path).open("r", encoding="utf-8") as file:
-        return json.load(file)
+def load_evidence(path, project_root=None):
+    evidence = load_json_file(path, "Authentication evidence", project_root)
+    if not isinstance(evidence, dict):
+        raise JSONInputError("Authentication evidence must be a JSON object.")
+    return evidence
 
 
 def write_report(evidence_path=DEFAULT_EVIDENCE_FILE, report_path=DEFAULT_REPORT_FILE):
@@ -132,11 +160,19 @@ def main():
     parser.add_argument("--output", type=Path, default=DEFAULT_REPORT_FILE)
     args = parser.parse_args()
 
-    report = write_report(args.evidence, args.output)
+    try:
+        report = write_report(args.evidence, args.output)
+    except (JSONInputError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 2
+    except OSError:
+        print("ERROR: Authentication evidence or output could not be accessed.", file=sys.stderr)
+        return 2
     print(f"Authentication report created: {args.output}")
     print("Findings:", report["summary"])
     print("Network requests made: NO")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

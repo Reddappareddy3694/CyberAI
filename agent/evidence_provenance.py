@@ -5,9 +5,13 @@ access, and never returns evidence contents or parser error details.
 """
 
 import hashlib
-import json
 import os
 from pathlib import Path
+
+if __package__:
+    from .json_input import JSONInputError, parse_json_bytes, read_json_bytes
+else:  # Support direct module execution/imports.
+    from json_input import JSONInputError, parse_json_bytes, read_json_bytes
 
 
 def _path_input(value):
@@ -137,11 +141,22 @@ def validate_evidence_provenance(evidence_file, metadata, project_root=None):
             result["status"] = "INVALID_FORMAT"
             result["details"].append("Evidence file format is not supported; expected JSON.")
             return result
-        with path.open("rb") as stream:
-            contents = stream.read()
+        contents = read_json_bytes(path, "Evidence file", project_root=root)
         result["sha256"] = hashlib.sha256(contents).hexdigest()
-        document = json.loads(contents)
-    except (OSError, UnicodeError, json.JSONDecodeError, RuntimeError):
+        document = parse_json_bytes(contents, "Evidence file")
+    except JSONInputError as error:
+        if "maximum JSON input size" in str(error):
+            result["status"] = "TOO_LARGE"
+            result["details"].append("Evidence file exceeds the 5 MiB JSON input limit.")
+            return result
+        if "outside the allowed project root" in str(error):
+            result["status"] = "INVALID_PATH"
+            result["details"].append("Evidence file changed to a path outside the project root.")
+            return result
+        result["status"] = "INVALID_FORMAT"
+        result["details"].append("Evidence file is unreadable or malformed JSON.")
+        return result
+    except (OSError, RuntimeError):
         result["status"] = "INVALID_FORMAT"
         result["details"].append("Evidence file is unreadable or malformed JSON.")
         return result

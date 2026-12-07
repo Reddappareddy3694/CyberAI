@@ -22,6 +22,22 @@ from agent.header_analyzer import build_report as build_header_report
 
 class UnifiedReportTests(unittest.TestCase):
     def setUp(self):
+        self._synthetic_project = tempfile.TemporaryDirectory()
+        self.addCleanup(self._synthetic_project.cleanup)
+        project_root = Path(self._synthetic_project.name)
+        for relative in ("evidence", "reports"):
+            (project_root / relative).mkdir(parents=True, exist_ok=True)
+        for name, value in (
+            ("BASE_DIR", project_root),
+            ("EVIDENCE_FILE", project_root / "evidence" / "paco_login_headers.json"),
+            ("AUTH_EVIDENCE_FILE", project_root / "evidence" / "authentication_sample.json"),
+            ("PACO_HEADER_REPORT_FILE", project_root / "reports" / "paco_header_report.json"),
+            ("REPORT_FILE", project_root / "reports" / "paco_security_report.html"),
+        ):
+            patcher = patch(f"agent.report_generator.{name}", value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
         self.paco_evidence = {
             "url": "https://paco.example/login?token=URL_SECRET",
             "status_code": 200,
@@ -51,6 +67,15 @@ class UnifiedReportTests(unittest.TestCase):
             "session_token": "SESSION_SECRET",
         }
         self.header_report = build_header_report(self.paco_evidence)
+        (project_root / "evidence" / "paco_login_headers.json").write_text(
+            json.dumps(self.paco_evidence), encoding="utf-8"
+        )
+        (project_root / "evidence" / "authentication_sample.json").write_text(
+            json.dumps(self.synthetic_auth), encoding="utf-8"
+        )
+        (project_root / "reports" / "paco_header_report.json").write_text(
+            json.dumps(self.header_report), encoding="utf-8"
+        )
 
     def test_report_entry_function_writes_compatible_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -90,7 +115,7 @@ class UnifiedReportTests(unittest.TestCase):
             source_agent = Path(__file__).resolve().parent.parent / "agent"
             for module in (
                 "report_generator.py", "auth_analyzer.py", "cookie_analyzer.py",
-                "evidence_quality.py", "evidence_provenance.py",
+                "evidence_quality.py", "evidence_provenance.py", "json_input.py",
             ):
                 shutil.copy2(source_agent / module, agent_dir / module)
             (agent_dir / "__init__.py").write_text("", encoding="utf-8")
@@ -418,6 +443,89 @@ class UnifiedReportTests(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertIn("MISSING_FILE", rendered)
         self.assertIn("Provenance validation never changes verification status", rendered)
+
+    def test_sensitive_csp_values_and_url_paths_are_redacted_in_html(self):
+        evidence = json.loads(json.dumps(self.paco_evidence))
+        evidence["url"] = "https://paco.example/reset/PATH_SECRET?token=URL_TOKEN_SECRET"
+        evidence["headers"]["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'nonce-CSP_NONCE_SECRET'; "
+            "report-uri https://report.example/?access_token=CSP_TOKEN_SECRET; "
+            "sid=SID_SECRET; session=SESSION_KEY_SECRET; auth=AUTH_SECRET; "
+            "client_secret=CLIENT_SECRET; api_token=API_TOKEN_SECRET; "
+            "authorization=Bearer AUTH_BEARER_SECRET; "
+            "authorization: Basic AUTH_BASIC_SECRET; "
+            "SiD=CASE_SID_SECRET; AUTHORIZATION: bEaReR CASE_BEARER_SECRET; "
+            "session_token=SESSION_TOKEN_SECRET; api_key=API_KEY_SECRET; "
+            "password=PASSWORD_FIELD_SECRET; "
+            "Bearer STANDALONE_BEARER_SECRET; Basic STANDALONE_BASIC_SECRET"
+        )
+        original = json.dumps(evidence, sort_keys=True)
+        header_report = build_header_report(evidence)
+        headers, cookies, authentication = unified_findings(
+            evidence, self.synthetic_auth, header_report
+        )
+        rendered = build_unified_report(evidence, headers, cookies, authentication)
+
+        for secret in (
+            "PATH_SECRET", "URL_TOKEN_SECRET", "CSP_NONCE_SECRET",
+            "CSP_TOKEN_SECRET", "SID_SECRET", "SESSION_KEY_SECRET", "AUTH_SECRET",
+            "CLIENT_SECRET", "API_TOKEN_SECRET", "AUTH_BEARER_SECRET",
+            "AUTH_BASIC_SECRET", "CASE_SID_SECRET", "CASE_BEARER_SECRET",
+            "SESSION_TOKEN_SECRET", "API_KEY_SECRET",
+            "PASSWORD_FIELD_SECRET", "STANDALONE_BEARER_SECRET",
+            "STANDALONE_BASIC_SECRET", "COOKIE_VALUE_SECRET",
+        ):
+            self.assertNotIn(secret, rendered)
+        self.assertIn("https://paco.example", rendered)
+        self.assertIn("nonce-[REDACTED]", rendered)
+        self.assertIn("access_token=[REDACTED]", rendered)
+        self.assertEqual(original, json.dumps(evidence, sort_keys=True))
+
+    def test_all_report_input_paths_reject_symlinks_outside_project(self):
+        project_root = Path(self._synthetic_project.name)
+        with tempfile.TemporaryDirectory() as outside_dir:
+            outside = Path(outside_dir)
+            outside_evidence = outside / "evidence.json"
+            outside_auth = outside / "auth.json"
+            outside_headers = outside / "headers.json"
+            outside_evidence.write_text(json.dumps(self.paco_evidence), encoding="utf-8")
+            outside_auth.write_text(json.dumps(self.synthetic_auth), encoding="utf-8")
+            outside_headers.write_text(json.dumps(self.header_report), encoding="utf-8")
+
+            links = (
+                project_root / "evidence" / "evidence_escape.json",
+                project_root / "evidence" / "auth_escape.json",
+                project_root / "reports" / "headers_escape.json",
+            )
+            try:
+                for link, target in zip(links, (outside_evidence, outside_auth, outside_headers)):
+                    link.symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest("Symlink creation is unavailable")
+
+            internal_evidence = project_root / "evidence" / "paco_login_headers.json"
+            internal_auth = project_root / "evidence" / "authentication_sample.json"
+            internal_headers = project_root / "reports" / "paco_header_report.json"
+            for index in range(3):
+                inputs = [internal_evidence, internal_auth, internal_headers]
+                inputs[index] = links[index]
+                output = project_root / "reports" / f"rejected-{index}.html"
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    result = report_main(*inputs, output)
+                self.assertEqual(result, 2)
+                self.assertIn("outside the allowed project root", stderr.getvalue())
+                self.assertNotIn(str(project_root), stderr.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_missing_cookie_flags_remain_not_assessed(self):
+        evidence = {"url": "https://synthetic.example", "headers": {},
+                    "cookies": [{"name": "fixture_cookie"}]}
+        header_report = {"target": evidence["url"], "findings": []}
+        _, cookies, _ = unified_findings(
+            evidence, {"synthetic": True, "controls": {}}, header_report
+        )
+        self.assertEqual([item["status"] for item in cookies], ["NOT ASSESSED"] * 3)
 
 
 if __name__ == "__main__":

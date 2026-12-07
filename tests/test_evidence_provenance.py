@@ -1,5 +1,4 @@
 import hashlib
-import io
 import json
 from pathlib import Path
 
@@ -55,15 +54,18 @@ def test_valid_file_has_sha256_and_is_read_only(tmp_path):
 
 
 def test_hash_and_json_validation_use_the_same_single_read(tmp_path, monkeypatch):
-    path = write_evidence(tmp_path, {"evidence_source": "Stale contents"})
     read_contents = b'{"evidence_source":"Offline fixture","value":"single snapshot"}'
+    path = tmp_path / "evidence.json"
+    path.write_bytes(read_contents)
     opens = []
+    import agent.json_input as json_input
+    original_open = json_input.os.open
 
-    def snapshot_open(target, mode="r", *args, **kwargs):
-        opens.append((target, mode))
-        return io.BytesIO(read_contents)
+    def counted_open(target, *args, **kwargs):
+        opens.append(target)
+        return original_open(target, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", snapshot_open)
+    monkeypatch.setattr(json_input.os, "open", counted_open)
     expected_hash = hashlib.sha256(read_contents).hexdigest()
     result = validate_evidence_provenance(
         path,
@@ -74,7 +76,6 @@ def test_hash_and_json_validation_use_the_same_single_read(tmp_path, monkeypatch
     assert result["status"] == "VALID"
     assert result["sha256"] == expected_hash
     assert len(opens) == 1
-    assert opens[0][1] == "rb"
 
 
 def test_invalid_format_is_distinguished(tmp_path):
@@ -105,15 +106,16 @@ def test_relative_traversal_is_rejected_before_open(tmp_path, monkeypatch, outsi
     outside = tmp_path / "outside.json"
     outside.write_text('{"evidence_source":"Offline fixture"}', encoding="utf-8")
     opened = []
-    original_open = Path.open
+    import agent.json_input as json_input
+    original_open = json_input.os.open
 
     def guarded_open(path, *args, **kwargs):
-        if path.resolve() == outside.resolve():
+        if Path(path).resolve() == outside.resolve():
             opened.append(path)
             raise AssertionError("Rejected evidence path was opened")
         return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", guarded_open)
+    monkeypatch.setattr(json_input.os, "open", guarded_open)
     result = validate_evidence_provenance(
         outside_reference,
         {"evidence_source": "Offline fixture", "evidence_file": outside_reference},
@@ -129,15 +131,16 @@ def test_absolute_path_outside_root_is_rejected_before_open(tmp_path, monkeypatc
     outside = tmp_path / "outside.json"
     outside.write_text('{"evidence_source":"Offline fixture"}', encoding="utf-8")
     opened = []
-    original_open = Path.open
+    import agent.json_input as json_input
+    original_open = json_input.os.open
 
     def guarded_open(path, *args, **kwargs):
-        if path.resolve() == outside.resolve():
+        if Path(path).resolve() == outside.resolve():
             opened.append(path)
             raise AssertionError("Rejected evidence path was opened")
         return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", guarded_open)
+    monkeypatch.setattr(json_input.os, "open", guarded_open)
     result = validate_evidence_provenance(
         outside,
         {"evidence_source": "Offline fixture", "evidence_file": str(outside)},
@@ -155,15 +158,16 @@ def test_recorded_metadata_path_outside_root_is_rejected_before_open(tmp_path, m
     outside = tmp_path / "outside.json"
     outside.write_text('{"evidence_source":"Offline fixture"}', encoding="utf-8")
     opened = []
-    original_open = Path.open
+    import agent.json_input as json_input
+    original_open = json_input.os.open
 
     def guarded_open(path, *args, **kwargs):
-        if path.resolve() in {inside.resolve(), outside.resolve()}:
+        if Path(path).resolve() in {inside.resolve(), outside.resolve()}:
             opened.append(path)
             raise AssertionError("Rejected provenance path was opened")
         return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", guarded_open)
+    monkeypatch.setattr(json_input.os, "open", guarded_open)
     result = validate_evidence_provenance(
         inside,
         {"evidence_source": "Offline fixture", "evidence_file": str(outside)},
@@ -184,15 +188,16 @@ def test_symlink_escape_is_rejected_before_open(tmp_path, monkeypatch):
     except (OSError, NotImplementedError):
         pytest.skip("Symlink creation is unavailable")
     opened = []
-    original_open = Path.open
+    import agent.json_input as json_input
+    original_open = json_input.os.open
 
     def guarded_open(path, *args, **kwargs):
-        if path.resolve() == outside.resolve():
+        if Path(path).resolve() == outside.resolve():
             opened.append(path)
             raise AssertionError("Escaping symlink was opened")
         return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", guarded_open)
+    monkeypatch.setattr(json_input.os, "open", guarded_open)
     result = validate_evidence_provenance(
         "link.json", {"evidence_source": "Offline fixture", "evidence_file": "link.json"}, root
     )

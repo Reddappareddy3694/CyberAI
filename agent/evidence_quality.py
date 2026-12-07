@@ -7,6 +7,11 @@ this engine. The engine never confirms a vulnerability or awards HIGH.
 
 from copy import deepcopy
 
+if __package__:
+    from .json_input import valid_text, valid_timestamp
+else:  # Support direct module imports.
+    from json_input import valid_text, valid_timestamp
+
 
 VALID_VERIFICATION = {
     "CONFIRMED",
@@ -31,7 +36,7 @@ def valid_verification_record(record):
     required = ("verifier", "method", "recorded_at", "result")
 
     if not all(
-        isinstance(record.get(field), str) and record[field].strip()
+        valid_text(record.get(field)) and record[field].strip()
         for field in required
     ):
         return False
@@ -44,23 +49,38 @@ def assess_finding_quality(finding):
     if not isinstance(finding, dict):
         raise ValueError("Finding must be a dictionary.")
 
+    evidence = finding.get("evidence")
+    if evidence is not None and not valid_text(evidence):
+        raise ValueError("Finding field 'evidence' must be text or null.")
+
     result = deepcopy(finding)
     trace = finding.get("traceability")
 
-    if not isinstance(trace, dict):
+    if trace is None:
         trace = {}
+    elif not isinstance(trace, dict):
+        raise ValueError("Finding field 'traceability' must be an object or null.")
+
+    for field in ("evidence_source", "evidence_file", "assessment_scope"):
+        value = trace.get(field)
+        if value is not None and not valid_text(value):
+            raise ValueError(f"Traceability field '{field}' must be text or null.")
+    timestamp = trace.get("collection_timestamp")
+    if timestamp is not None and not valid_timestamp(timestamp):
+        raise ValueError("Traceability field 'collection_timestamp' must be an ISO 8601 timestamp or null.")
 
     limitations = trace.get("limitations", [])
     if not isinstance(limitations, list):
-        limitations = ["Limitations metadata is invalid."]
+        raise ValueError("Traceability field 'limitations' must be a list.")
+    if any(not valid_text(item) or not item.strip() for item in limitations):
+        raise ValueError("Each traceability limitation must be non-empty valid UTF-8 text.")
 
     source = trace.get("evidence_source", "")
     synthetic = (
-        "synthetic" in str(source).lower()
-        or any("synthetic" in str(item).lower() for item in limitations)
+        "synthetic" in (source or "").lower()
+        or any("synthetic" in item.lower() for item in limitations)
     )
 
-    evidence = finding.get("evidence")
     has_evidence = isinstance(evidence, str) and bool(evidence.strip())
 
     has_source = isinstance(source, str) and bool(str(source).strip())
@@ -71,10 +91,19 @@ def assess_finding_quality(finding):
     )
 
     verification = trace.get("verification_status", "NOT ASSESSED")
+    if verification is not None and not valid_text(verification):
+        raise ValueError("Traceability field 'verification_status' must be text or null.")
     if not isinstance(verification, str) or verification not in VALID_VERIFICATION:
         verification = "NOT ASSESSED"
 
     verification_record = trace.get("verification_record")
+    if verification_record is not None:
+        if not isinstance(verification_record, dict):
+            raise ValueError("Traceability field 'verification_record' must be an object or null.")
+        for field in ("verifier", "method", "recorded_at", "result"):
+            value = verification_record.get(field)
+            if value is not None and not valid_text(value):
+                raise ValueError(f"Verification record field '{field}' must be text.")
     # This is only a record-presence indicator. The record is not proof that
     # the named verifier, method, timestamp, or result is authentic.
     verification_record_present = valid_verification_record(verification_record)

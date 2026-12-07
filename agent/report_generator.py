@@ -1,20 +1,23 @@
 
-import json
 import html
+import re
+import sys
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 
 if __package__:
     from .auth_analyzer import analyze_authentication, load_evidence as load_auth_evidence
-    from .cookie_analyzer import analyze_cookies as run_cookie_analyzer
+    from .cookie_analyzer import analyze_cookies as run_cookie_analyzer, validate_cookies
     from .evidence_quality import assess_findings_quality
     from .evidence_provenance import validate_evidence_provenance
+    from .json_input import JSONInputError, load_json_file, valid_text, valid_timestamp
 else:  # Support the existing `python agent/report_generator.py` entry point.
     from auth_analyzer import analyze_authentication, load_evidence as load_auth_evidence
-    from cookie_analyzer import analyze_cookies as run_cookie_analyzer
+    from cookie_analyzer import analyze_cookies as run_cookie_analyzer, validate_cookies
     from evidence_quality import assess_findings_quality
     from evidence_provenance import validate_evidence_provenance
+    from json_input import JSONInputError, load_json_file, valid_text, valid_timestamp
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 EVIDENCE_FILE = BASE_DIR / "evidence" / "paco_login_headers.json"
@@ -30,30 +33,121 @@ SAFE_DISPLAY_HEADERS = {
     "x-frame-options",
 }
 VERIFICATION_STATUSES = {"CONFIRMED", "LIKELY", "SUSPECTED", "NOT ASSESSED"}
+HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+SECRET_ASSIGNMENT = re.compile(
+    r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|"
+    r"(?:access|refresh|session|api|client|id|jwt)[_-]?(?:token|secret|key|id)|"
+    r"sid|session|sessionid|auth|jwt|token|api[_-]?key|password|passwd|secret|credential)"
+    r"\b\s*[:=]\s*(?:(?:bearer|basic)\s+)?"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s;,&]+)"
+)
+NONCE_VALUE = re.compile(r"(?i)\bnonce(?:-|\s*=\s*)['\"]?[^'\";,\s>]+")
+AUTH_SCHEME_VALUE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/-]+=*")
 
 
-def load_evidence():
-    if not EVIDENCE_FILE.exists():
-        raise FileNotFoundError(
-            f"Evidence file not found: {EVIDENCE_FILE}"
-        )
-
-    with EVIDENCE_FILE.open("r", encoding="utf-8") as file:
-        return json.load(file)
+def load_evidence(path=EVIDENCE_FILE, project_root=None):
+    evidence = load_json_file(path, "Report evidence", project_root)
+    if not isinstance(evidence, dict):
+        raise JSONInputError("Report evidence must be a JSON object.")
+    return validate_evidence(evidence)
 
 
-def load_paco_header_report(path=PACO_HEADER_REPORT_FILE):
-    path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(
-            f"PACO header analysis report not found: {path}. "
-            "Generate it from evidence/paco_login_headers.json first."
-        )
-    with path.open("r", encoding="utf-8") as file:
-        return json.load(file)
+def load_paco_header_report(path=PACO_HEADER_REPORT_FILE, project_root=None):
+    report = load_json_file(path, "PACO header report", project_root)
+    if not isinstance(report, dict):
+        raise JSONInputError("PACO header report must be a JSON object.")
+    return report
+
+
+def _valid_header_value(value):
+    return valid_text(value) and not any(
+        (ord(char) < 32 and char != "\t") or ord(char) == 127
+        for char in value
+    )
+
+
+def validate_headers(headers):
+    """Validate an HTTP header mapping and its displayable values."""
+    if not isinstance(headers, dict):
+        raise ValueError("Evidence field 'headers' must be an object.")
+    for name, value in headers.items():
+        if not valid_text(name) or not name.strip() or not HEADER_NAME.fullmatch(name):
+            raise ValueError("Each evidence header name must be a non-empty HTTP token.")
+        if not _valid_header_value(value):
+            raise ValueError(f"Evidence header '{name}' must have a valid single-line text value.")
+
+
+def validate_evidence(data):
+    """Validate top-level report evidence and its displayed HTTP metadata."""
+    if not isinstance(data, dict):
+        raise ValueError("Report evidence must be a JSON object.")
+    for field in ("url", "collected_at"):
+        value = data.get(field)
+        if value is not None and not valid_text(value):
+            raise ValueError(f"Evidence field '{field}' must be valid UTF-8 text or null.")
+        if field == "collected_at" and value is not None and not valid_timestamp(value):
+            raise ValueError("Evidence field 'collected_at' must be an ISO 8601 timestamp or null.")
+    status = data.get("status_code")
+    if status is not None and not (
+        type(status) is int and 100 <= status <= 599
+        or valid_text(status) and re.fullmatch(r"[1-5][0-9]{2}", status)
+    ):
+        raise ValueError("Evidence field 'status_code' must be an HTTP 100-599 status integer or three-digit text, or null.")
+
+    validate_headers(data.get("headers", {}))
+    validate_cookies(data.get("cookies", []))
+    return data
+
+
+def validate_header_report(report, data):
+    """Validate analyzer output before any finding fields are consumed."""
+    if not isinstance(report, dict):
+        raise ValueError("PACO header report must be a JSON object.")
+    target = report.get("target")
+    if not valid_text(target) or not target.strip():
+        raise ValueError("Header report requires a non-empty text field 'target'.")
+    if target != data.get("url"):
+        raise ValueError("PACO header report target does not match the saved evidence target.")
+    findings = report.get("findings")
+    if not isinstance(findings, list):
+        raise ValueError("PACO header report field 'findings' must be a list.")
+    allowed_statuses = {"PRESENT", "MISSING", "NOT DETECTED"}
+    for index, finding in enumerate(findings):
+        prefix = f"Header finding at index {index}"
+        if not isinstance(finding, dict):
+            raise ValueError(f"{prefix} must be an object.")
+        name = finding.get("header")
+        if not valid_text(name) or not HEADER_NAME.fullmatch(name):
+            raise ValueError(f"{prefix} field 'header' must be a valid header name.")
+        status = finding.get("status")
+        if not isinstance(status, str) or status not in allowed_statuses:
+            raise ValueError(f"{prefix} field 'status' must be PRESENT, MISSING, or NOT DETECTED.")
+        if not valid_text(finding.get("note")):
+            raise ValueError(f"{prefix} field 'note' must be valid UTF-8 text.")
+        value = finding.get("value")
+        if "value" not in finding or value is not None and not _valid_header_value(value):
+            raise ValueError(f"{prefix} field 'value' must be valid single-line text or null.")
+        severity = finding.get("severity")
+        if severity is not None and not valid_text(severity):
+            raise ValueError(f"{prefix} field 'severity' must be text or null.")
+    return findings
+
+
+def redact_sensitive_values(value):
+    """Redact recognizable credentials and nonce-like values for display only."""
+    text = str(value)
+    text = SECRET_ASSIGNMENT.sub(lambda match: f"{match.group(1)}=[REDACTED]", text)
+    text = NONCE_VALUE.sub("nonce-[REDACTED]", text)
+    text = AUTH_SCHEME_VALUE.sub(lambda match: f"{match.group(1)} [REDACTED]", text)
+    return text
+
+
+def safe_display(value):
+    return escape(redact_sensitive_values(value))
 
 
 def analyze_headers(headers):
+    validate_headers(headers)
     findings = []
 
     checks = [
@@ -113,36 +207,33 @@ def analyze_headers(headers):
 
 
 def analyze_cookies(cookies):
+    cookies = validate_cookies(cookies)
     findings = []
 
     for cookie in cookies:
         name = cookie.get("name", "Unknown cookie")
-
-        if not cookie.get("secure", False):
+        for field, label, recommendation in (
+            ("secure", "Secure", "Confirm whether this cookie should be restricted to HTTPS connections."),
+            ("httponly", "HttpOnly", "Review whether JavaScript access to this cookie is necessary."),
+            ("samesite", "SameSite", "Review the required cross-site cookie behavior and CSRF protections."),
+        ):
+            value = cookie.get(field)
+            if field == "httponly" and name.lower() == "xsrf-token" and value is False:
+                continue
+            elif value is True or (field == "samesite" and isinstance(value, str) and value.strip()):
+                continue
+            elif value is False:
+                status = "REVIEW REQUIRED"
+                evidence = f"{label} attribute was not observed."
+            else:
+                status = "NOT ASSESSED"
+                evidence = f"No explicit {label} metadata was supplied."
             findings.append({
                 "category": "Cookie",
-                "title": f"{name}: Secure attribute",
-                "status": "REVIEW REQUIRED",
-                "evidence": "Secure attribute was not observed.",
-                "recommendation": "Confirm whether this cookie should be restricted to HTTPS connections."
-            })
-
-        if not cookie.get("httponly", False) and name.lower() != "xsrf-token":
-            findings.append({
-                "category": "Cookie",
-                "title": f"{name}: HttpOnly attribute",
-                "status": "REVIEW REQUIRED",
-                "evidence": "HttpOnly attribute was not observed.",
-                "recommendation": "Review whether JavaScript access to this cookie is necessary."
-            })
-
-        if not cookie.get("samesite"):
-            findings.append({
-                "category": "Cookie",
-                "title": f"{name}: SameSite attribute",
-                "status": "REVIEW REQUIRED",
-                "evidence": "SameSite attribute was not explicitly observed.",
-                "recommendation": "Review the required cross-site cookie behavior and CSRF protections."
+                "title": f"{name}: {label}",
+                "status": status,
+                "evidence": evidence,
+                "recommendation": recommendation,
             })
 
     return findings
@@ -153,14 +244,16 @@ def escape(value):
 
 
 def safe_target(value):
-    """Omit URL credentials, query strings, and fragments from reports."""
+    """Show only the URL origin so path segments cannot expose secrets."""
     try:
         parsed = urlsplit(str(value))
-        if parsed.scheme and parsed.netloc:
+        if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
             host = parsed.hostname or ""
+            if ":" in host:
+                host = f"[{host}]"
             if parsed.port:
                 host = f"{host}:{parsed.port}"
-            return urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+            return urlunsplit((parsed.scheme.lower(), host, "", "", ""))
     except ValueError:
         pass
     return "Local evidence"
@@ -289,20 +382,15 @@ def finding_presentation(finding, synthetic=False):
 
 def unified_findings(data, authentication_evidence, header_report=None):
     """Combine saved PACO header output, PACO cookie metadata, and synthetic auth."""
+    validate_evidence(data)
+    if not isinstance(authentication_evidence, dict):
+        raise ValueError("Authentication evidence must be a JSON object.")
     if authentication_evidence.get("synthetic") is not True:
         raise ValueError("Authentication input must be explicitly marked synthetic.")
 
     if header_report is None:
-        header_report = load_paco_header_report()
-    if not isinstance(header_report, dict):
-        raise ValueError("PACO header report must be a JSON object.")
-    if header_report.get("target") != data.get("url"):
-        raise ValueError(
-            "PACO header report target does not match the saved PACO evidence target."
-        )
-    header_results = header_report.get("findings")
-    if not isinstance(header_results, list):
-        raise ValueError("PACO header report must contain a findings list.")
+        header_report = load_paco_header_report(project_root=BASE_DIR)
+    header_results = validate_header_report(header_report, data)
 
     paco_timestamp = data.get("collected_at")
     if not isinstance(paco_timestamp, str) or not paco_timestamp.strip():
@@ -326,13 +414,14 @@ def unified_findings(data, authentication_evidence, header_report=None):
     }
     for item in header_results:
         present = item["status"] == "PRESENT"
-        if item["header"] == "csp-frame-ancestors" and item.get("value"):
+        display_value = redact_sensitive_values(item["value"]) if item.get("value") else None
+        if item["header"] == "csp-frame-ancestors" and display_value:
             observed_evidence = (
-                f"Content-Security-Policy: {item['value']}; "
+                f"Content-Security-Policy: {display_value}; "
                 "frame-ancestors directive not detected."
             )
-        elif item.get("value"):
-            observed_evidence = f"{item['header']}: {item['value']}"
+        elif display_value:
+            observed_evidence = f"{item['header']}: {display_value}"
         else:
             observed_evidence = f"{item['header']} was not present in the captured response."
         header_findings.append({
@@ -434,8 +523,59 @@ def unified_findings(data, authentication_evidence, header_report=None):
     return header_findings, cookie_findings, auth_findings
 
 
+def validate_render_findings(findings, group_name):
+    """Reject malformed finding metadata before HTML rendering begins."""
+    if not isinstance(findings, list):
+        raise ValueError(f"{group_name.capitalize()} findings must be a list.")
+    text_fields = (
+        "observed_evidence", "security_interpretation",
+        "verification_steps_required", "potential_impact_unconfirmed",
+        "recommended_remediation",
+    )
+    for index, finding in enumerate(findings):
+        prefix = f"{group_name.capitalize()} finding at index {index}"
+        if not isinstance(finding, dict):
+            raise ValueError(f"{prefix} must be an object.")
+        for field in ("title", "status"):
+            if not valid_text(finding.get(field)):
+                raise ValueError(f"{prefix} field '{field}' must be valid UTF-8 text.")
+        presentation = finding.get("presentation")
+        if not isinstance(presentation, dict):
+            raise ValueError(f"{prefix} field 'presentation' must be an object.")
+        for field in text_fields:
+            if not valid_text(presentation.get(field)):
+                raise ValueError(f"{prefix} presentation field '{field}' must be text.")
+        quality = presentation.get("evidence_quality")
+        if not isinstance(quality, dict):
+            raise ValueError(f"{prefix} Evidence Quality must be an object.")
+        if not valid_text(quality.get("level")):
+            raise ValueError(f"{prefix} Evidence Quality field 'level' must be text.")
+        reasons = quality.get("reasons")
+        if not isinstance(reasons, list) or any(not valid_text(item) for item in reasons):
+            raise ValueError(f"{prefix} Evidence Quality reasons must be a list of text.")
+        for field in ("synthetic_evidence", "independent_verification_record_present"):
+            if type(quality.get(field)) is not bool:
+                raise ValueError(f"{prefix} Evidence Quality field '{field}' must be boolean.")
+        trace = finding.get("traceability")
+        if not isinstance(trace, dict):
+            raise ValueError(f"{prefix} field 'traceability' must be an object.")
+        for field in ("evidence_source", "evidence_file", "assessment_scope", "verification_status"):
+            if not valid_text(trace.get(field)):
+                raise ValueError(f"{prefix} traceability field '{field}' must be text.")
+        timestamp = trace.get("collection_timestamp")
+        if timestamp is not None and not valid_timestamp(timestamp):
+            raise ValueError(f"{prefix} traceability field 'collection_timestamp' must be an ISO 8601 timestamp or null.")
+        limitations = trace.get("limitations")
+        if not isinstance(limitations, list) or any(not valid_text(item) for item in limitations):
+            raise ValueError(f"{prefix} traceability limitations must be a list of text.")
+
+
 def build_unified_report(data, header_findings, cookie_findings, auth_findings):
     """Render actual PACO evidence and synthetic auth evidence in distinct sections."""
+    validate_evidence(data)
+    validate_render_findings(header_findings, "header")
+    validate_render_findings(cookie_findings, "cookie")
+    validate_render_findings(auth_findings, "authentication")
     def safe_evidence_reference(value):
         try:
             candidate = Path(str(value))
@@ -464,7 +604,7 @@ def build_unified_report(data, header_findings, cookie_findings, auth_findings):
             )
     provenance_rows = "".join(
         "<tr>" + "".join(
-            f"<td>{escape(value)}</td>" for value in (
+            f"<td>{safe_display(value)}</td>" for value in (
                 safe_evidence_reference(item["evidence_file"]), item["status"], item["sha256"] or "Not available",
                 "; ".join(item["details"]),
             )
@@ -482,7 +622,7 @@ def build_unified_report(data, header_findings, cookie_findings, auth_findings):
                 ("Limitations", "; ".join(metadata["limitations"])),
             )
             return "<div class=\"traceability\"><strong>Traceability</strong><dl>" + "".join(
-                f"<dt><strong>{escape(label)}</strong></dt><dd>{escape(value)}</dd>"
+                f"<dt><strong>{escape(label)}</strong></dt><dd>{safe_display(value)}</dd>"
                 for label, value in fields
             ) + "</dl></div>"
 
@@ -497,7 +637,7 @@ def build_unified_report(data, header_findings, cookie_findings, auth_findings):
         def render_value(finding, key):
             value = finding["presentation"][key]
             if key != "evidence_quality":
-                return escape(value)
+                return safe_display(value)
             quality = value
             reasons = " ".join(quality["reasons"])
             synthetic_label = "Yes" if quality["synthetic_evidence"] else "No"
@@ -505,15 +645,15 @@ def build_unified_report(data, header_findings, cookie_findings, auth_findings):
                 "Yes" if quality["independent_verification_record_present"] else "No"
             )
             return (
-                f"<strong>Quality level:</strong> {escape(quality['level'])}<br>"
-                f"<strong>Explanation/reasons:</strong> {escape(reasons)}<br>"
+                f"<strong>Quality level:</strong> {safe_display(quality['level'])}<br>"
+                f"<strong>Explanation/reasons:</strong> {safe_display(reasons)}<br>"
                 f"<strong>Synthetic evidence:</strong> {escape(synthetic_label)}<br>"
                 "<strong>Independent verification record present:</strong> "
                 f"{escape(verification_label)}"
             )
         rows = "".join(
             "<tr>" + "".join(
-                f"<td>{escape(finding['title'])}</td><td>{escape(finding['status'])}</td>"
+                f"<td>{safe_display(finding['title'])}</td><td>{safe_display(finding['status'])}</td>"
                 + "".join(
                     f"<td>{render_value(finding, key)}</td>"
                     for key, _ in presentation_fields
@@ -530,13 +670,13 @@ def build_unified_report(data, header_findings, cookie_findings, auth_findings):
 
     headers = data.get("headers", {})
     header_rows = "".join(
-        f"<tr><td>{escape(name)}</td><td>{escape(value)}</td></tr>"
+        f"<tr><td>{escape(name)}</td><td>{safe_display(value)}</td></tr>"
         for name, value in headers.items()
         if name.lower() in SAFE_DISPLAY_HEADERS
     )
     cookie_rows = "".join(
         "<tr>" + "".join(
-            f"<td>{escape(cookie.get(key) if cookie.get(key) is not None else 'Not observed')}</td>"
+            f"<td>{safe_display(cookie.get(key) if cookie.get(key) is not None else 'Not observed')}</td>"
             for key in ("name", "secure", "httponly", "samesite", "path")
         ) + "</tr>"
         for cookie in data.get("cookies", [])
@@ -561,7 +701,7 @@ th {{background:#eaf0f7}} .notice {{background:#fff5dc;padding:15px;border-left:
 .traceability dt {{margin-top:7px}} .traceability dd {{margin:2px 0 0 12px}}
 </style></head><body><main>
 <section><h1>CyberAI Unified Security Assessment</h1>
-<p><strong>Actual evidence target:</strong> {escape(safe_target(data.get('url', 'Local evidence')))}</p>
+<p><strong>Actual evidence target:</strong> {safe_display(safe_target(data.get('url', 'Local evidence')))}</p>
 <p><strong>HTTP status:</strong> {escape(data.get('status_code', 'Unknown'))}</p>
 <p><strong>Report generated:</strong> {escape(generated)}</p>
 <p><strong>Assessment method:</strong> Deterministic analysis of local evidence; no live requests.</p></section>
@@ -592,16 +732,24 @@ th {{background:#eaf0f7}} .notice {{background:#fff5dc;padding:15px;border-left:
 
 
 def build_report(data, findings):
+    validate_evidence(data)
+    if not isinstance(findings, list):
+        raise ValueError("Report findings must be a list.")
     rows = ""
 
     for finding in findings:
+        if not isinstance(finding, dict):
+            raise ValueError("Each report finding must be an object.")
+        for field in ("category", "title", "status", "evidence", "recommendation"):
+            if not valid_text(finding.get(field)):
+                raise ValueError(f"Report finding field '{field}' must be valid UTF-8 text.")
         rows += f"""
         <tr>
-            <td>{escape(finding['category'])}</td>
-            <td>{escape(finding['title'])}</td>
-            <td><strong>{escape(finding['status'])}</strong></td>
-            <td>{escape(finding['evidence'])}</td>
-            <td>{escape(finding['recommendation'])}</td>
+            <td>{safe_display(finding['category'])}</td>
+            <td>{safe_display(finding['title'])}</td>
+            <td><strong>{safe_display(finding['status'])}</strong></td>
+            <td>{safe_display(finding['evidence'])}</td>
+            <td>{safe_display(finding['recommendation'])}</td>
         </tr>
         """
 
@@ -614,19 +762,22 @@ def build_report(data, findings):
         header_rows += f"""
         <tr>
             <td>{escape(name)}</td>
-            <td>{escape(value)}</td>
+            <td>{safe_display(value)}</td>
         </tr>
         """
 
     cookie_rows = ""
     for cookie in data.get("cookies", []):
+        secure = cookie.get("secure")
+        httponly = cookie.get("httponly")
+        samesite = cookie.get("samesite")
         cookie_rows += f"""
         <tr>
-            <td>{escape(cookie.get('name', 'Unknown'))}</td>
-            <td>{escape(cookie.get('secure', False))}</td>
-            <td>{escape(cookie.get('httponly', False))}</td>
-            <td>{escape(cookie.get('samesite') or 'Not observed')}</td>
-            <td>{escape(cookie.get('path') or 'Not observed')}</td>
+            <td>{safe_display(cookie.get('name', 'Unknown'))}</td>
+            <td>{safe_display(secure if secure is not None else 'NOT ASSESSED')}</td>
+            <td>{safe_display(httponly if httponly is not None else 'NOT ASSESSED')}</td>
+            <td>{safe_display(samesite if samesite else 'NOT ASSESSED')}</td>
+            <td>{safe_display(cookie.get('path') or 'Not observed')}</td>
         </tr>
         """
 
@@ -696,7 +847,7 @@ th {{ background: #eaf0f7; }}
 
 <section>
 <h1>CyberAI Security Assessment</h1>
-<p><strong>Target:</strong> {escape(safe_target(data.get('url', 'Unknown')))}</p>
+<p><strong>Target:</strong> {safe_display(safe_target(data.get('url', 'Unknown')))}</p>
 <p><strong>HTTP status:</strong> {escape(data.get('status_code', 'Unknown'))}</p>
 <p><strong>Report generated:</strong> {escape(generated)}</p>
 <p><strong>Review items:</strong> {review_count}</p>
@@ -767,22 +918,32 @@ by this evidence collection.
 
 def main(evidence_file=EVIDENCE_FILE, auth_evidence_file=AUTH_EVIDENCE_FILE,
          header_report_file=PACO_HEADER_REPORT_FILE, report_file=REPORT_FILE):
-    with Path(evidence_file).open("r", encoding="utf-8") as file:
-        data = json.load(file)
-    authentication_evidence = load_auth_evidence(auth_evidence_file)
-    header_report = load_paco_header_report(header_report_file)
-    header_findings, cookie_findings, auth_findings = unified_findings(
-        data, authentication_evidence, header_report
-    )
-    findings = header_findings + cookie_findings
-    report = build_unified_report(data, header_findings, cookie_findings, auth_findings)
+    try:
+        data = load_evidence(evidence_file, project_root=BASE_DIR)
+        authentication_evidence = load_auth_evidence(
+            auth_evidence_file, project_root=BASE_DIR
+        )
+        header_report = load_paco_header_report(
+            header_report_file, project_root=BASE_DIR
+        )
+        header_findings, cookie_findings, auth_findings = unified_findings(
+            data, authentication_evidence, header_report
+        )
+        findings = header_findings + cookie_findings
+        report = build_unified_report(data, header_findings, cookie_findings, auth_findings)
 
-    report_file = Path(report_file)
-    report_file.parent.mkdir(parents=True, exist_ok=True)
-    report_file.write_text(report, encoding="utf-8")
+        report_file = Path(report_file)
+        report_file.parent.mkdir(parents=True, exist_ok=True)
+        report_file.write_text(report, encoding="utf-8")
+    except (JSONInputError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 2
+    except OSError:
+        print("ERROR: Report inputs or output could not be accessed.", file=sys.stderr)
+        return 2
 
     print("===== CYBERAI REPORT GENERATOR =====")
-    print("Target:", data.get("url", "Unknown"))
+    print("Target:", safe_target(data.get("url", "Unknown")))
     print("HTTP status:", data.get("status_code", "Unknown"))
     print("Findings requiring review:", sum(
         1 for item in findings
@@ -793,7 +954,8 @@ def main(evidence_file=EVIDENCE_FILE, auth_evidence_file=AUTH_EVIDENCE_FILE,
     print("Synthetic authentication checks:", len(auth_findings))
     print("Cookie values, passwords, or session tokens included: NO")
     print("===== REPORT GENERATION COMPLETE =====")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
