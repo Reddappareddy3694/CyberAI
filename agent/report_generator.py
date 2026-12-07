@@ -8,14 +8,18 @@ from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 
 if __package__:
-    from .assessment_config import DEFAULT_CONFIG, load_config
+    from .assessment_config import (
+        ASSESSMENT_PROFILES, DEFAULT_CONFIG, load_config, resolve_profile,
+    )
     from .auth_analyzer import analyze_authentication, load_evidence as load_auth_evidence
     from .cookie_analyzer import analyze_cookies as run_cookie_analyzer, validate_cookies
     from .evidence_quality import assess_findings_quality
     from .evidence_provenance import validate_evidence_provenance
     from .json_input import JSONInputError, load_json_file, valid_text, valid_timestamp
 else:  # Support the existing `python agent/report_generator.py` entry point.
-    from assessment_config import DEFAULT_CONFIG, load_config
+    from assessment_config import (
+        ASSESSMENT_PROFILES, DEFAULT_CONFIG, load_config, resolve_profile,
+    )
     from auth_analyzer import analyze_authentication, load_evidence as load_auth_evidence
     from cookie_analyzer import analyze_cookies as run_cookie_analyzer, validate_cookies
     from evidence_quality import assess_findings_quality
@@ -979,10 +983,17 @@ by this evidence collection.
 
 def main(evidence_file=EVIDENCE_FILE, auth_evidence_file=AUTH_EVIDENCE_FILE,
          header_report_file=PACO_HEADER_REPORT_FILE, report_file=REPORT_FILE,
-         config_path=None):
+         config_path=None, profile=None):
     try:
+        if config_path is not None and profile is not None:
+            raise ValueError("--config and --profile cannot be used together; choose one.")
         # Configuration is fully validated before any evidence is opened.
-        config = load_config(config_path, BASE_DIR) if config_path is not None else DEFAULT_CONFIG
+        if profile is not None:
+            config = resolve_profile(profile)
+        elif config_path is not None:
+            config = load_config(config_path, BASE_DIR)
+        else:
+            config = DEFAULT_CONFIG
         data = load_evidence(
             evidence_file,
             project_root=BASE_DIR,
@@ -1019,11 +1030,11 @@ def main(evidence_file=EVIDENCE_FILE, auth_evidence_file=AUTH_EVIDENCE_FILE,
     print("===== CYBERAI REPORT GENERATOR =====")
     print("Target:", safe_target(data.get("url", "Unknown")))
     print("HTTP status:", data.get("status_code", "Unknown"))
-    print("Findings requiring review:", sum(
+    print("Findings requiring review (headers/cookies):", sum(
         1 for item in findings
         if item["status"] in ("NOT OBSERVED", "REVIEW REQUIRED")
     ))
-    print("Total checks:", len(findings))
+    print("Total header/cookie checks:", len(findings))
     print("Report created:", report_file)
     print("Synthetic authentication checks:", len(auth_findings))
     print("Cookie values, passwords, or session tokens included: NO")
@@ -1033,6 +1044,11 @@ def main(evidence_file=EVIDENCE_FILE, auth_evidence_file=AUTH_EVIDENCE_FILE,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate a report from saved local CyberAI evidence.")
-    parser.add_argument("--config", type=Path, help="Optional project-local assessment configuration JSON.")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--config", type=Path, help="Optional project-local assessment configuration JSON.")
+    selection.add_argument(
+        "--profile", choices=tuple(ASSESSMENT_PROFILES),
+        help="Built-in analyzer profile.",
+    )
     args = parser.parse_args()
-    raise SystemExit(main(config_path=args.config))
+    raise SystemExit(main(config_path=args.config, profile=args.profile))

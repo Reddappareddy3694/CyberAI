@@ -147,6 +147,12 @@ class UnifiedReportTests(unittest.TestCase):
                 ["agent/report_generator.py"],
                 ["-m", "agent.report_generator", "--config", "config/assessment.json"],
                 ["agent/report_generator.py", "--config", "config/assessment.json"],
+                ["-m", "agent.report_generator", "--profile", "basic"],
+                ["agent/report_generator.py", "--profile", "basic"],
+                ["-m", "agent.report_generator", "--profile", "web-security"],
+                ["agent/report_generator.py", "--profile", "web-security"],
+                ["-m", "agent.report_generator", "--profile", "authentication-focused"],
+                ["agent/report_generator.py", "--profile", "authentication-focused"],
             ):
                 with self.subTest(mode=mode):
                     result = subprocess.run(
@@ -155,6 +161,9 @@ class UnifiedReportTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("REPORT GENERATION COMPLETE", result.stdout)
+                    self.assertIn("Findings requiring review (headers/cookies):", result.stdout)
+                    self.assertIn("Total header/cookie checks:", result.stdout)
+                    self.assertIn("Synthetic authentication checks:", result.stdout)
                     report_path = reports_dir / "paco_security_report.html"
                     self.assertTrue(report_path.is_file())
                     rendered = report_path.read_text(encoding="utf-8")
@@ -163,8 +172,45 @@ class UnifiedReportTests(unittest.TestCase):
                         self.assertIn("CLI synthetic fixture", rendered)
                         self.assertNotIn("Synthetic authentication evidence — NOT PACO FINDINGS", rendered)
                         self.assertNotIn("Actual PACO evidence: HTTP headers", rendered)
+                    elif "--profile" in mode:
+                        profile = mode[mode.index("--profile") + 1]
+                        if profile == "authentication-focused":
+                            self.assertIn("Findings requiring review (headers/cookies): 0", result.stdout)
+                            self.assertIn("Total header/cookie checks: 0", result.stdout)
+                            self.assertNotIn("Synthetic authentication checks: 0", result.stdout)
+                        elif profile == "basic":
+                            self.assertNotIn("Total header/cookie checks: 0", result.stdout)
+                            self.assertIn("Synthetic authentication checks: 0", result.stdout)
+                        else:
+                            self.assertNotIn("Total header/cookie checks: 0", result.stdout)
+                            self.assertNotIn("Synthetic authentication checks: 0", result.stdout)
+                        self.assertEqual(
+                            "Actual PACO evidence: HTTP headers" in rendered,
+                            profile != "authentication-focused",
+                        )
+                        self.assertEqual(
+                            "Actual PACO evidence: cookie attributes" in rendered,
+                            profile != "authentication-focused",
+                        )
+                        self.assertEqual(
+                            "Synthetic authentication evidence — NOT PACO FINDINGS" in rendered,
+                            profile != "basic",
+                        )
                     else:
+                        self.assertNotIn("Total header/cookie checks: 0", result.stdout)
+                        self.assertNotIn("Synthetic authentication checks: 0", result.stdout)
                         self.assertIn("Synthetic authentication evidence — NOT PACO FINDINGS", rendered)
+
+            report_path = reports_dir / "paco_security_report.html"
+            before_conflict = report_path.read_bytes()
+            conflict = subprocess.run(
+                [sys.executable, "-m", "agent.report_generator",
+                 "--config", "config/assessment.json", "--profile", "basic"],
+                cwd=project, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("not allowed with", conflict.stderr)
+            self.assertEqual(report_path.read_bytes(), before_conflict)
 
     def test_auth_evidence_must_be_explicitly_synthetic(self):
         with self.assertRaises(ValueError):

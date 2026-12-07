@@ -7,9 +7,12 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from agent.assessment_config import DEFAULT_CONFIG, load_config, validate_config
+from agent.assessment_config import (
+    ASSESSMENT_PROFILES, DEFAULT_CONFIG, load_config, resolve_profile,
+    validate_config,
+)
 from agent.header_analyzer import build_report as build_header_report
-from agent.report_generator import main as report_main
+from agent.report_generator import main as report_main, unified_findings
 
 
 class AssessmentConfigTests(unittest.TestCase):
@@ -26,6 +29,26 @@ class AssessmentConfigTests(unittest.TestCase):
         self.assertFalse(actual["analyzers"]["cookies"])
         self.assertTrue(actual["analyzers"]["headers"])
         self.assertTrue(actual["analyzers"]["authentication"])
+
+    def test_profiles_have_exact_analyzers_and_existing_config_defaults(self):
+        expected = {
+            "basic": {"headers": True, "cookies": True, "authentication": False},
+            "web-security": {"headers": True, "cookies": True, "authentication": True},
+            "authentication-focused": {
+                "headers": False, "cookies": False, "authentication": True,
+            },
+        }
+        self.assertEqual(ASSESSMENT_PROFILES, expected)
+        for name, analyzers in expected.items():
+            with self.subTest(profile=name):
+                resolved = resolve_profile(name)
+                self.assertEqual(resolved["analyzers"], analyzers)
+                self.assertEqual(resolved["scope"], DEFAULT_CONFIG["scope"])
+                self.assertEqual(resolved["report"], DEFAULT_CONFIG["report"])
+
+    def test_unknown_profile_is_rejected_with_supported_choices(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported assessment profile.*basic.*web-security.*authentication-focused"):
+            resolve_profile("unknown")
 
     def test_unknown_keys_versions_and_types_have_setting_specific_errors(self):
         cases = (
@@ -183,6 +206,126 @@ class AssessmentConfigTests(unittest.TestCase):
                     "authentication": "Synthetic authentication evidence — NOT PACO FINDINGS",
                 }
                 self.assertNotIn(section_labels[disabled_name], rendered)
+
+    def test_each_profile_runs_in_temp_project_and_skips_disabled_paths(self):
+        disabled_calls = {
+            "basic": ("load_auth_evidence", "analyze_authentication"),
+            "web-security": (),
+            "authentication-focused": (
+                "load_paco_header_report", "validate_header_report",
+                "validate_cookies", "run_cookie_analyzer",
+            ),
+        }
+        section_labels = {
+            "headers": "Actual PACO evidence: HTTP headers",
+            "cookies": "Actual PACO evidence: cookie attributes",
+            "authentication": "Synthetic authentication evidence — NOT PACO FINDINGS",
+        }
+        for profile in ASSESSMENT_PROFILES:
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for folder in ("evidence", "reports"):
+                    (root / folder).mkdir()
+                evidence = {
+                    "url": "https://fixture.invalid", "status_code": 200,
+                    "headers": {"Content-Security-Policy": "default-src 'self'"},
+                    "cookies": [{"name": "fixture", "secure": False}],
+                }
+                authentication = {
+                    "synthetic": True,
+                    "controls": {"mfa_available": False},
+                }
+                header_report = build_header_report(evidence)
+                evidence_path = root / "evidence" / "evidence.json"
+                auth_path = root / "evidence" / "auth.json"
+                header_path = root / "reports" / "headers.json"
+                output_path = root / "reports" / "report.html"
+                evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+                auth_path.write_text(json.dumps(authentication), encoding="utf-8")
+                header_path.write_text(json.dumps(header_report), encoding="utf-8")
+
+                with patch("agent.report_generator.BASE_DIR", root), \
+                        patch("agent.report_generator.EVIDENCE_FILE", evidence_path), \
+                        patch("agent.report_generator.AUTH_EVIDENCE_FILE", auth_path), \
+                        patch("agent.report_generator.PACO_HEADER_REPORT_FILE", header_path), \
+                        patch("agent.report_generator.REPORT_FILE", output_path), \
+                        ExitStack() as stack:
+                    for call_name in disabled_calls[profile]:
+                        stack.enter_context(patch(
+                            f"agent.report_generator.{call_name}",
+                            side_effect=AssertionError(f"disabled {profile} path ran"),
+                        ))
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        result = report_main(
+                            evidence_path, auth_path, header_path, output_path,
+                            profile=profile,
+                        )
+                self.assertEqual(result, 0)
+                rendered = output_path.read_text(encoding="utf-8")
+                self.assertEqual(section_labels["headers"] in rendered,
+                                 ASSESSMENT_PROFILES[profile]["headers"])
+                self.assertEqual(section_labels["cookies"] in rendered,
+                                 ASSESSMENT_PROFILES[profile]["cookies"])
+                self.assertEqual(section_labels["authentication"] in rendered,
+                                 ASSESSMENT_PROFILES[profile]["authentication"])
+
+    def test_profiles_preserve_active_analyzer_classifications_and_verification(self):
+        evidence = {
+            "url": "https://fixture.invalid", "status_code": 200,
+            "headers": {"Content-Security-Policy": "default-src 'self'"},
+            "cookies": [{"name": "fixture", "secure": False}],
+        }
+        authentication = {
+            "synthetic": True,
+            "controls": {"mfa_available": False},
+        }
+        header_report = build_header_report(evidence)
+        baseline = unified_findings(evidence, authentication, header_report)
+
+        for profile, switches in ASSESSMENT_PROFILES.items():
+            with self.subTest(profile=profile):
+                selected = unified_findings(
+                    evidence, authentication, header_report, switches
+                )
+                for index, enabled in enumerate(
+                    (switches["headers"], switches["cookies"], switches["authentication"])
+                ):
+                    if not enabled:
+                        self.assertEqual(selected[index], [])
+                        continue
+                    signature = lambda group: [
+                        (item["title"], item["status"],
+                         item["traceability"]["verification_status"],
+                         item["evidence_quality"]["is_vulnerability_confirmed"])
+                        for item in group
+                    ]
+                    self.assertEqual(signature(selected[index]), signature(baseline[index]))
+
+    def test_profile_and_config_conflict_fails_before_reads_or_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "assessment.json"
+            report_path = root / "reports" / "report.html"
+            with patch("agent.report_generator.BASE_DIR", root), \
+                    patch("agent.report_generator.load_config", side_effect=AssertionError("config read")) as config_reader, \
+                    patch("agent.report_generator.load_evidence", side_effect=AssertionError("evidence read")) as evidence_reader, \
+                    patch("agent.report_generator.load_auth_evidence", side_effect=AssertionError("auth read")) as auth_reader, \
+                    patch("agent.report_generator.load_paco_header_report", side_effect=AssertionError("headers read")) as header_reader, \
+                    patch("agent.report_generator.analyze_authentication", side_effect=AssertionError("auth analyzer")) as auth_analyzer, \
+                    patch("agent.report_generator.run_cookie_analyzer", side_effect=AssertionError("cookie analyzer")) as cookie_analyzer, \
+                    patch("agent.report_generator.validate_cookies", side_effect=AssertionError("cookie validation")) as cookie_validator, \
+                    patch("agent.report_generator.validate_header_report", side_effect=AssertionError("header analysis")) as header_validator, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                result = report_main(
+                    report_file=report_path, config_path=config_path, profile="basic"
+                )
+            self.assertEqual(result, 2)
+            for dependency in (config_reader, evidence_reader, auth_reader,
+                               header_reader, auth_analyzer, cookie_analyzer,
+                               cookie_validator, header_validator):
+                dependency.assert_not_called()
+            self.assertFalse(report_path.exists())
+            self.assertFalse(report_path.parent.exists())
 
     def test_cookie_validation_follows_switch_and_header_validation_remains_active(self):
         with tempfile.TemporaryDirectory() as directory:

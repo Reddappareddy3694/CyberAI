@@ -17,6 +17,23 @@ DEFAULT_CONFIG = {
         "include_empty_sections": True,
     },
 }
+ASSESSMENT_PROFILES = {
+    "basic": {
+        "headers": True,
+        "cookies": True,
+        "authentication": False,
+    },
+    "web-security": {
+        "headers": True,
+        "cookies": True,
+        "authentication": True,
+    },
+    "authentication-focused": {
+        "headers": False,
+        "cookies": False,
+        "authentication": True,
+    },
+}
 
 
 def _object(value, setting):
@@ -85,6 +102,19 @@ def validate_config(document):
             raise ValueError(f"Configuration 'report.{name}' must be a boolean.")
         result["report"][name] = value
     return result
+
+
+def resolve_profile(name):
+    """Return a built-in analyzer preset normalized by the config schema."""
+    if not isinstance(name, str) or name not in ASSESSMENT_PROFILES:
+        supported = ", ".join(ASSESSMENT_PROFILES)
+        raise ValueError(
+            f"Unsupported assessment profile '{name}'. Choose one of: {supported}."
+        )
+    return validate_config({
+        "schema_version": SCHEMA_VERSION,
+        "analyzers": dict(ASSESSMENT_PROFILES[name]),
+    })
 
 
 def load_config(path, project_root):
