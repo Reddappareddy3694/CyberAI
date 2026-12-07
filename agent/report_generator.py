@@ -1,4 +1,5 @@
 
+import argparse
 import html
 import re
 import sys
@@ -7,12 +8,14 @@ from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 
 if __package__:
+    from .assessment_config import DEFAULT_CONFIG, load_config
     from .auth_analyzer import analyze_authentication, load_evidence as load_auth_evidence
     from .cookie_analyzer import analyze_cookies as run_cookie_analyzer, validate_cookies
     from .evidence_quality import assess_findings_quality
     from .evidence_provenance import validate_evidence_provenance
     from .json_input import JSONInputError, load_json_file, valid_text, valid_timestamp
 else:  # Support the existing `python agent/report_generator.py` entry point.
+    from assessment_config import DEFAULT_CONFIG, load_config
     from auth_analyzer import analyze_authentication, load_evidence as load_auth_evidence
     from cookie_analyzer import analyze_cookies as run_cookie_analyzer, validate_cookies
     from evidence_quality import assess_findings_quality
@@ -45,11 +48,14 @@ NONCE_VALUE = re.compile(r"(?i)\bnonce(?:-|\s*=\s*)['\"]?[^'\";,\s>]+")
 AUTH_SCHEME_VALUE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/-]+=*")
 
 
-def load_evidence(path=EVIDENCE_FILE, project_root=None):
+def load_evidence(path=EVIDENCE_FILE, project_root=None,
+                  validate_cookie_metadata=True):
     evidence = load_json_file(path, "Report evidence", project_root)
     if not isinstance(evidence, dict):
         raise JSONInputError("Report evidence must be a JSON object.")
-    return validate_evidence(evidence)
+    return validate_evidence(
+        evidence, validate_cookie_metadata=validate_cookie_metadata
+    )
 
 
 def load_paco_header_report(path=PACO_HEADER_REPORT_FILE, project_root=None):
@@ -77,7 +83,7 @@ def validate_headers(headers):
             raise ValueError(f"Evidence header '{name}' must have a valid single-line text value.")
 
 
-def validate_evidence(data):
+def validate_evidence(data, validate_cookie_metadata=True):
     """Validate top-level report evidence and its displayed HTTP metadata."""
     if not isinstance(data, dict):
         raise ValueError("Report evidence must be a JSON object.")
@@ -95,7 +101,8 @@ def validate_evidence(data):
         raise ValueError("Evidence field 'status_code' must be an HTTP 100-599 status integer or three-digit text, or null.")
 
     validate_headers(data.get("headers", {}))
-    validate_cookies(data.get("cookies", []))
+    if validate_cookie_metadata:
+        validate_cookies(data.get("cookies", []))
     return data
 
 
@@ -380,24 +387,36 @@ def finding_presentation(finding, synthetic=False):
     return presentation
 
 
-def unified_findings(data, authentication_evidence, header_report=None):
+def unified_findings(data, authentication_evidence, header_report=None,
+                     enabled_analyzers=None):
     """Combine saved PACO header output, PACO cookie metadata, and synthetic auth."""
-    validate_evidence(data)
-    if not isinstance(authentication_evidence, dict):
+    if enabled_analyzers is None:
+        enabled_analyzers = {"headers": True, "cookies": True, "authentication": True}
+    validate_evidence(
+        data, validate_cookie_metadata=enabled_analyzers["cookies"]
+    )
+    if not isinstance(authentication_evidence, dict) and enabled_analyzers["authentication"]:
         raise ValueError("Authentication evidence must be a JSON object.")
-    if authentication_evidence.get("synthetic") is not True:
+    if (enabled_analyzers["authentication"]
+            and authentication_evidence.get("synthetic") is not True):
         raise ValueError("Authentication input must be explicitly marked synthetic.")
 
-    if header_report is None:
+    if enabled_analyzers["headers"] and header_report is None:
         header_report = load_paco_header_report(project_root=BASE_DIR)
-    header_results = validate_header_report(header_report, data)
+    header_results = (
+        validate_header_report(header_report, data)
+        if enabled_analyzers["headers"] else []
+    )
 
     paco_timestamp = data.get("collected_at")
     if not isinstance(paco_timestamp, str) or not paco_timestamp.strip():
         paco_timestamp = None
     paco_file = EVIDENCE_FILE.relative_to(BASE_DIR).as_posix()
     paco_header_report_file = PACO_HEADER_REPORT_FILE.relative_to(BASE_DIR).as_posix()
-    auth_timestamp = authentication_evidence.get("collected_at")
+    auth_timestamp = (
+        authentication_evidence.get("collected_at")
+        if enabled_analyzers["authentication"] else None
+    )
     if not isinstance(auth_timestamp, str) or not auth_timestamp.strip():
         auth_timestamp = None
     auth_file = AUTH_EVIDENCE_FILE.relative_to(BASE_DIR).as_posix()
@@ -445,7 +464,10 @@ def unified_findings(data, authentication_evidence, header_report=None):
             ),
         })
 
-    cookie_results = run_cookie_analyzer(data.get("cookies", []))
+    cookie_results = (
+        run_cookie_analyzer(data.get("cookies", []))
+        if enabled_analyzers["cookies"] else []
+    )
     cookie_findings = []
     for cookie in cookie_results:
         known_checks = {check["issue"]: check["note"] for check in cookie["checks"]}
@@ -497,7 +519,10 @@ def unified_findings(data, authentication_evidence, header_report=None):
                 ),
             })
 
-    auth_findings = analyze_authentication(authentication_evidence)
+    auth_findings = (
+        analyze_authentication(authentication_evidence)
+        if enabled_analyzers["authentication"] else []
+    )
     for finding in auth_findings:
         finding["traceability"] = traceability(
             "Synthetic authentication control fixture", auth_file, auth_timestamp,
@@ -570,12 +595,19 @@ def validate_render_findings(findings, group_name):
             raise ValueError(f"{prefix} traceability limitations must be a list of text.")
 
 
-def build_unified_report(data, header_findings, cookie_findings, auth_findings):
+def build_unified_report(data, header_findings, cookie_findings, auth_findings,
+                         config=None):
     """Render actual PACO evidence and synthetic auth evidence in distinct sections."""
-    validate_evidence(data)
+    config = config or DEFAULT_CONFIG
+    validate_evidence(
+        data, validate_cookie_metadata=config["analyzers"]["cookies"]
+    )
     validate_render_findings(header_findings, "header")
     validate_render_findings(cookie_findings, "cookie")
     validate_render_findings(auth_findings, "authentication")
+    enabled = config["analyzers"]
+    preferences = config["report"]
+    scope = config["scope"]
     def safe_evidence_reference(value):
         try:
             candidate = Path(str(value))
@@ -680,12 +712,48 @@ def build_unified_report(data, header_findings, cookie_findings, auth_findings):
             for key in ("name", "secure", "httponly", "samesite", "path")
         ) + "</tr>"
         for cookie in data.get("cookies", [])
-    )
+    ) if enabled["cookies"] else ""
     synthetic_findings = [
         {**item, "evidence": f"Synthetic fixture: {item['evidence']}"}
         for item in auth_findings
     ]
     generated = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+    def report_section(name, heading, content, has_findings=True):
+        if not enabled[name] or (not preferences["include_empty_sections"] and not has_findings):
+            return ""
+        return f"<section><h2>{heading}</h2>{content}</section>"
+
+    scope_section = ""
+    if preferences["include_assessment_scope"] and scope:
+        scope_parts = []
+        for key, label in (("assessment_name", "Assessment"), ("description", "Description"),
+                           ("in_scope", "In scope"), ("out_of_scope", "Out of scope")):
+            if key in scope:
+                values = scope[key] if isinstance(scope[key], list) else [scope[key]]
+                scope_parts.append(
+                    f"<p><strong>{escape(label)}:</strong> "
+                    f"{safe_display('; '.join(values))}</p>"
+                )
+        scope_section = "<section><h2>Assessment scope metadata</h2>" + "".join(scope_parts) + "</section>"
+
+    header_section = report_section(
+        "headers", "1. Actual PACO evidence: HTTP headers",
+        "<p>Results below come only from the local PACO response evidence file.</p>"
+        + (f"<table><tr><th>Header</th><th>Captured value</th></tr>{header_rows}</table>" if preferences["include_empty_sections"] or header_findings else "")
+        + finding_table(header_findings), bool(header_findings),
+    )
+    cookie_section = report_section(
+        "cookies", "2. Actual PACO evidence: cookie attributes",
+        "<p>Cookie values are never included. Only names and security attributes from local metadata are shown.</p>"
+        + (f"<table><tr><th>Cookie name</th><th>Secure</th><th>HttpOnly</th><th>SameSite</th><th>Path</th></tr>{cookie_rows}</table>" if preferences["include_empty_sections"] or cookie_findings else "")
+        + finding_table(cookie_findings), bool(cookie_findings),
+    )
+    auth_section = report_section(
+        "authentication", "3. Synthetic authentication evidence — NOT PACO FINDINGS",
+        "<div class=\"notice\"><strong>Separate synthetic fixture.</strong> These results are illustrative test data and do not describe PACO or any real service.</div>"
+        + finding_table(synthetic_findings), bool(auth_findings),
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8">
@@ -705,17 +773,10 @@ th {{background:#eaf0f7}} .notice {{background:#fff5dc;padding:15px;border-left:
 <p><strong>HTTP status:</strong> {escape(data.get('status_code', 'Unknown'))}</p>
 <p><strong>Report generated:</strong> {escape(generated)}</p>
 <p><strong>Assessment method:</strong> Deterministic analysis of local evidence; no live requests.</p></section>
-<section><h2>1. Actual PACO evidence: HTTP headers</h2>
-<p>Results below come only from the local PACO response evidence file.</p>
-<table><tr><th>Header</th><th>Captured value</th></tr>{header_rows}</table>
-{finding_table(header_findings)}</section>
-<section><h2>2. Actual PACO evidence: cookie attributes</h2>
-<p>Cookie values are never included. Only names and security attributes from local metadata are shown.</p>
-<table><tr><th>Cookie name</th><th>Secure</th><th>HttpOnly</th><th>SameSite</th><th>Path</th></tr>{cookie_rows}</table>
-{finding_table(cookie_findings)}</section>
-<section><h2>3. Synthetic authentication evidence — NOT PACO FINDINGS</h2>
-<div class="notice"><strong>Separate synthetic fixture.</strong> These results are illustrative test data and do not describe PACO or any real service.</div>
-{finding_table(synthetic_findings)}</section>
+{scope_section}
+{header_section}
+{cookie_section}
+{auth_section}
 <section><h2>4. Evidence provenance validation</h2>
 <p>Checks are deterministic and local: file existence, JSON readability, required provenance metadata, source consistency where the file embeds a source, and SHA-256 integrity digest. The digest is informational unless a trusted recorded digest is supplied; this check does not authenticate evidence or verify findings.</p>
 <table><tr><th>Evidence file</th><th>Validation status</th><th>SHA-256</th><th>Details</th></tr>{provenance_rows}</table>
@@ -917,20 +978,33 @@ by this evidence collection.
 
 
 def main(evidence_file=EVIDENCE_FILE, auth_evidence_file=AUTH_EVIDENCE_FILE,
-         header_report_file=PACO_HEADER_REPORT_FILE, report_file=REPORT_FILE):
+         header_report_file=PACO_HEADER_REPORT_FILE, report_file=REPORT_FILE,
+         config_path=None):
     try:
-        data = load_evidence(evidence_file, project_root=BASE_DIR)
-        authentication_evidence = load_auth_evidence(
-            auth_evidence_file, project_root=BASE_DIR
+        # Configuration is fully validated before any evidence is opened.
+        config = load_config(config_path, BASE_DIR) if config_path is not None else DEFAULT_CONFIG
+        data = load_evidence(
+            evidence_file,
+            project_root=BASE_DIR,
+            validate_cookie_metadata=config["analyzers"]["cookies"],
         )
-        header_report = load_paco_header_report(
-            header_report_file, project_root=BASE_DIR
-        )
+        authentication_evidence = None
+        if config["analyzers"]["authentication"]:
+            authentication_evidence = load_auth_evidence(
+                auth_evidence_file, project_root=BASE_DIR
+            )
+        header_report = None
+        if config["analyzers"]["headers"]:
+            header_report = load_paco_header_report(
+                header_report_file, project_root=BASE_DIR
+            )
         header_findings, cookie_findings, auth_findings = unified_findings(
-            data, authentication_evidence, header_report
+            data, authentication_evidence, header_report, config["analyzers"]
         )
         findings = header_findings + cookie_findings
-        report = build_unified_report(data, header_findings, cookie_findings, auth_findings)
+        report = build_unified_report(
+            data, header_findings, cookie_findings, auth_findings, config
+        )
 
         report_file = Path(report_file)
         report_file.parent.mkdir(parents=True, exist_ok=True)
@@ -958,4 +1032,7 @@ def main(evidence_file=EVIDENCE_FILE, auth_evidence_file=AUTH_EVIDENCE_FILE,
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description="Generate a report from saved local CyberAI evidence.")
+    parser.add_argument("--config", type=Path, help="Optional project-local assessment configuration JSON.")
+    args = parser.parse_args()
+    raise SystemExit(main(config_path=args.config))

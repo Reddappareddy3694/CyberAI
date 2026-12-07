@@ -114,7 +114,7 @@ class UnifiedReportTests(unittest.TestCase):
 
             source_agent = Path(__file__).resolve().parent.parent / "agent"
             for module in (
-                "report_generator.py", "auth_analyzer.py", "cookie_analyzer.py",
+                "report_generator.py", "assessment_config.py", "auth_analyzer.py", "cookie_analyzer.py",
                 "evidence_quality.py", "evidence_provenance.py", "json_input.py",
             ):
                 shutil.copy2(source_agent / module, agent_dir / module)
@@ -129,10 +129,24 @@ class UnifiedReportTests(unittest.TestCase):
             (reports_dir / "paco_header_report.json").write_text(
                 json.dumps(self.header_report), encoding="utf-8"
             )
+            config_dir = project / "config"
+            config_dir.mkdir()
+            (config_dir / "assessment.json").write_text(json.dumps({
+                "schema_version": 1,
+                "scope": {"assessment_name": "CLI synthetic fixture"},
+                "analyzers": {
+                    "headers": False,
+                    "cookies": False,
+                    "authentication": False,
+                },
+                "report": {"include_assessment_scope": True},
+            }), encoding="utf-8")
 
             for mode in (
                 ["-m", "agent.report_generator"],
                 ["agent/report_generator.py"],
+                ["-m", "agent.report_generator", "--config", "config/assessment.json"],
+                ["agent/report_generator.py", "--config", "config/assessment.json"],
             ):
                 with self.subTest(mode=mode):
                     result = subprocess.run(
@@ -145,7 +159,12 @@ class UnifiedReportTests(unittest.TestCase):
                     self.assertTrue(report_path.is_file())
                     rendered = report_path.read_text(encoding="utf-8")
                     self.assertIn("CyberAI Unified Security Assessment", rendered)
-                    self.assertIn("Synthetic authentication evidence — NOT PACO FINDINGS", rendered)
+                    if "--config" in mode:
+                        self.assertIn("CLI synthetic fixture", rendered)
+                        self.assertNotIn("Synthetic authentication evidence — NOT PACO FINDINGS", rendered)
+                        self.assertNotIn("Actual PACO evidence: HTTP headers", rendered)
+                    else:
+                        self.assertIn("Synthetic authentication evidence — NOT PACO FINDINGS", rendered)
 
     def test_auth_evidence_must_be_explicitly_synthetic(self):
         with self.assertRaises(ValueError):

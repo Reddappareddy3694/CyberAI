@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "scope": {
+    "assessment_name": "Local evidence review",
+    "description": "Offline analysis of previously saved evidence.",
+    "in_scope": ["Saved response headers", "Saved cookie attributes"],
+    "out_of_scope": ["Live requests", "Authenticated testing", "Exploitation"]
+  },
+  "analyzers": {
+    "headers": true,
+    "cookies": true,
+    "authentication": true
+  },
+  "report": {
+    "include_assessment_scope": true,
+    "include_empty_sections": true
+  }
+}
